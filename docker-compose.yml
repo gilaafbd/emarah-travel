@@ -1,0 +1,46 @@
+# Runs on its own network with its own database and limits, so it cannot slow down or take down other sites.
+name: emarah-travel
+services:
+  app:
+    build: .
+    image: emarah-travel
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgres://travel:${DB_PASSWORD:?set DB_PASSWORD in .env}@db:5432/travel
+      SETUP_CODE: ${SETUP_CODE:?set SETUP_CODE in .env}
+      TZ_NAME: ${TZ_NAME:-Asia/Riyadh}
+    ports: ["127.0.0.1:${PORT:-8096}:8080"]
+    volumes: ["uploads:/data/uploads"]
+    mem_limit: 512m
+    cpus: 1
+    security_opt: ["no-new-privileges:true"]
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment: { POSTGRES_USER: travel, POSTGRES_DB: travel, POSTGRES_PASSWORD: "${DB_PASSWORD}" }
+    volumes: ["db:/var/lib/postgresql/data"]
+    mem_limit: 512m
+    cpus: 1
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U travel"], interval: 5s, timeout: 5s, retries: 20 }
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment: { PGPASSWORD: "${DB_PASSWORD}" }
+    volumes: ["./backups:/backups"]
+    mem_limit: 128m
+    # one database copy a day, kept for 14 days
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        while true; do
+          f=/backups/travel-$$(date +%F).dump
+          pg_dump -h db -U travel -Fc travel > $$f.part && mv $$f.part $$f && find /backups -name '*.dump' -mtime +14 -delete
+          sleep 86400
+        done
+volumes: { db: {}, uploads: {} }
