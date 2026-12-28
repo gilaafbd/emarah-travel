@@ -31,6 +31,7 @@
   "devDependencies": {
     "@fontsource/barlow": "^6.0.1",
     "@fontsource/barlow-semi-condensed": "^6.0.1",
+    "@fontsource/noto-sans-bengali": "^6.0.0",
     "@types/node": "^26.6.12",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",

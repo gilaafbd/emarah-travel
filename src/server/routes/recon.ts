@@ -94,7 +94,7 @@ export default async function recon(app: FastifyInstance) {
 
     let file: FileRow[]
     if (/\.pdf$/i.test(up.filename)) {
-      if (kind !== 'IATA') throw bad('Upload an .xlsx or .csv statement')
+      if (kind !== 'IATA') throw bad('Upload an Excel or CSV statement')
       let text = ''
       try {
         const pdf = await getDocumentProxy(new Uint8Array(buf))
@@ -145,7 +145,7 @@ export default async function recon(app: FastifyInstance) {
       const summary = summarize(items)
       const withBal = file.filter(r => r.balance !== null)
       const file_open = withBal.length ? r2(withBal[0].balance! - (kind === 'BANK' ? withBal[0].amount : -withBal[0].amount)) : null, file_close = withBal.length ? withBal.at(-1)!.balance : null
-      const result = { kind, period_from: from, period_to: to, file_name: up.filename, account_name: account?.name, vendor_name: vendor?.name, file_opening: file_open, file_closing: file_close, soft_opening: soft_open, soft_closing: soft_close, summary }
+      const result = { kind, account_id: account?.id, period_from: from, period_to: to, file_name: up.filename, account_name: account?.name, vendor_name: vendor?.name, file_opening: file_open, file_closing: file_close, soft_opening: soft_open, soft_closing: soft_close, summary }
       if (preview) return { ...result, items: items.slice(0, 3000), preview: true }
 
       const no = await nextNo(c, 'REC')

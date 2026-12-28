@@ -1,37 +1,58 @@
 import { useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { addDays, api, day, int, money, qs, r2, useApi } from '../api.ts'
 import { Amt, Confirm, DateRange, Dialog, Err, FormDialog, Head, Icon, label, List, opt, Pick, Search, Stats, Table, Tabs, Tag, toast, useApp, type Col, type Field } from '../ui.tsx'
 import { branchField, foreignFields, foreignPatch, saleCols, useAccounts } from './sales.tsx'
 
 export const TYPES: [string, string][] = [['EXPENSE', 'Daily operating expense'], ['PAYMENT', 'Vendor / supplier payment'], ['BSP_PAYMENT', 'Airline / BSP payment'], ['AGENT_PAYMENT', 'Agent / sub-agent payment'], ['DUE_COLLECTION', 'Client due collection'], ['AGENT_INFLOW', 'Received from agent / vendor'], ['DIRECT_SALE', 'Counter direct sale / income'], ['CUSTOMER_REFUND', 'Money returned to client'], ['BANK_DEPOSIT', 'Bank deposit (cash to bank)'], ['BANK_WITHDRAWAL', 'Bank withdrawal (bank to cash)'], ['BANK_TRANSFER', 'Bank to bank transfer'], ['DRAWER_TRANSFER', 'Cash drawer transfer']]
-const PRODUCTS = ['Air ticket', 'Reissue', 'Visa', 'Umrah', 'Hajj', 'Hotel', 'Transport', 'Tour package', 'Cargo', 'Airport service', 'Investor', 'General', 'Other']
-export function EntryForm({ type, preset, onClose, onSaved }: { type: string; preset?: any; onClose: () => void; onSaved: () => void }) {
+const PRODUCTS = ['Air ticket', 'Air ticket, no commission', 'Reissue', 'Visa', 'Umrah', 'Umrah visa agent', 'Hajj', 'Hajj pre-registration', 'Hotel', 'Transport', 'Food', 'Tour package', 'Cargo', 'Airport service', 'Investor', 'General', 'Other']
+const CONTRA = ['BANK_DEPOSIT', 'BANK_WITHDRAWAL', 'BANK_TRANSFER', 'DRAWER_TRANSFER']
+/** One form for every kind of entry. With `entry`, that saved entry is corrected and keeps its number. */
+export function EntryForm({ type, preset, entry, onClose, onSaved }: { type: string; preset?: any; entry?: any; onClose: () => void; onSaved: () => void }) {
   const { look, today, me, branch } = useApp(), { cash, bank } = useAccounts(), home = branch || me.branch_id
   const allCash = look.accounts.filter(a => a.kind === 'CASH')
-  const contra = (v: any) => ['BANK_DEPOSIT', 'BANK_WITHDRAWAL', 'BANK_TRANSFER', 'DRAWER_TRANSFER'].includes(v.type), fromCash = (v: any) => ['BANK_DEPOSIT', 'DRAWER_TRANSFER'].includes(v.type), toCash = (v: any) => ['BANK_WITHDRAWAL', 'DRAWER_TRANSFER'].includes(v.type), vend = (v: any) => ['PAYMENT', 'BSP_PAYMENT', 'AGENT_PAYMENT', 'AGENT_INFLOW'].includes(v.type)
+  const contra = (v: any) => CONTRA.includes(v.type), fromCash = (v: any) => ['BANK_DEPOSIT', 'DRAWER_TRANSFER'].includes(v.type), toCash = (v: any) => ['BANK_WITHDRAWAL', 'DRAWER_TRANSFER'].includes(v.type), vend = (v: any) => ['PAYMENT', 'BSP_PAYMENT', 'AGENT_PAYMENT', 'AGENT_INFLOW'].includes(v.type)
   const heads = (sale: boolean) => look.heads.filter(h => (h.kind === 'INCOME') === sale && !/^(TICKET|REISSUE|BAGGAGE|EMD|VOID|ADM|ACM|REFUND|PLV)/.test(h.system_key ?? '')).map(h => ({ value: h.id, label: h.name }))
   const acc = (name: string, lab: string | ((v: any) => string), when: (v: any) => boolean, list: (br: any) => any[]): Field => ({ name, label: lab as string, type: 'pick', opts: v => opt(list(v.branch_id)), req: true, when })
   const fields: Field[] = [
-    ...branchField(look, me).map(f => ({ ...f, span: 4 as const })), { name: 'date', label: 'Date', type: 'date', req: true }, { name: 'type', label: 'Transaction type', type: 'select', req: true, opts: TYPES.map(([value, l]) => ({ value, label: l })) },
+    ...(entry ? [] : branchField(look, me).map(f => ({ ...f, span: 4 as const }))), { name: 'date', label: 'Date', type: 'date', req: true }, { name: 'type', label: 'Transaction type', type: 'select', req: true, opts: TYPES.filter(([t]) => !entry || (CONTRA.includes(t) === CONTRA.includes(entry.txn_type) && !['DUE_COLLECTION', 'CUSTOMER_REFUND'].includes(t))).map(([value, l]) => ({ value, label: l })) },
     { name: 'head_id', label: 'Category / head', type: 'pick', req: true, when: v => v.type === 'EXPENSE', opts: heads(false) }, { name: 'head_id', label: 'Income head', type: 'pick', req: true, when: v => v.type === 'DIRECT_SALE', opts: heads(true) },
-    { name: 'client_id', label: 'Client', type: 'client', req: true, when: v => ['DUE_COLLECTION', 'CUSTOMER_REFUND'].includes(v.type) }, { name: 'vendor_id', label: 'Agent / vendor', type: 'pick', req: true, when: vend, opts: opt(look.vendors) },
+    { name: 'client_id', label: 'Client', type: 'client', req: true, when: v => ['DUE_COLLECTION', 'CUSTOMER_REFUND'].includes(v.type) }, { name: 'client_id', label: 'Client, if known', type: 'client', when: v => v.type === 'DIRECT_SALE' }, { name: 'vendor_id', label: 'Agent, vendor or staff', type: 'pick', req: true, when: vend, opts: opt(look.vendors) },
     { name: 'product', label: 'Product', type: 'pick', when: v => ['PAYMENT', 'BSP_PAYMENT'].includes(v.type), opts: PRODUCTS.map(value => ({ value, label: value })) }, { name: 'sub_type', label: 'Payment for', type: 'select', when: v => ['PAYMENT', 'BSP_PAYMENT', 'AGENT_PAYMENT'].includes(v.type), opts: ['Invoice settlement', 'Wallet top-up', 'Advance payment'].map(value => ({ value, label: value })) },
     { name: 'method', label: 'Payment method', type: 'select', req: true, when: v => !contra(v), opts: [{ value: 'CASH', label: 'Cash in hand' }, { value: 'BANK', label: 'Bank / online transfer' }] },
     acc('account_id', 'Cash drawer', v => !contra(v) && v.method === 'CASH', cash), acc('account_id', 'Bank account', v => !contra(v) && v.method === 'BANK', bank), acc('account_id', 'From cash drawer', v => contra(v) && fromCash(v), cash), acc('account_id', 'From bank account', v => contra(v) && !fromCash(v), bank), acc('to_account_id', 'To cash drawer', v => contra(v) && toCash(v), () => allCash), acc('to_account_id', 'To bank account', v => contra(v) && !toCash(v), bank),
     { name: 'amount', label: 'Amount (SAR)', type: 'money', req: true }, { name: 'charge', label: 'Transfer charge', type: 'money', when: contra }, { name: 'trx_no', label: 'Transaction / cheque number', when: v => v.method === 'BANK' && !contra(v) }, { name: 'reference_no', label: 'Reference number' },
-    ...foreignFields(look, 'amount').map(f => ({ ...f, when: (v: any) => !contra(v) && (f.when?.(v) ?? true) })),
+    ...foreignFields(look, 'amount').map(f => ({ ...f, when: (v: any) => !contra(v) && (!f.when || !!f.when(v)) })),
     { name: 'files', label: 'Bill, slip or invoice', type: 'files', span: 6 }, { name: 'particulars', label: 'Particulars', type: 'area', span: 6, ph: 'What it was for' },
   ]
   const fx = foreignPatch(look, 'amount')
-  return <FormDialog title="New cashbook entry" fields={fields} action="Save entry" onClose={onClose} onSaved={onSaved} done={r => `Saved as ${r.voucher_no}`}
-    initial={{ date: today, type, method: 'CASH', sub_type: 'Invoice settlement', branch_id: home, files: [], account_id: cash(preset?.branch_id ?? home)[0]?.id ?? '', to_account_id: bank(home)[0]?.id ?? '', ...preset }}
+  const old = entry && { ...Object.fromEntries(Object.entries(entry).map(([k, v]) => [k, v ?? ''])), date: entry.edate, type: entry.txn_type, foreign: !!entry.currency, files: [] }
+  return <FormDialog title={entry ? `Edit ${entry.voucher_no}` : 'New cashbook entry'} fields={fields} action={entry ? 'Save changes' : 'Save entry'} onClose={onClose} onSaved={onSaved} done={r => (entry ? `${r.voucher_no} corrected` : `Saved as ${r.voucher_no}`)}
+    initial={old ?? { date: today, type, method: 'CASH', sub_type: 'Invoice settlement', branch_id: home, files: [], account_id: cash(preset?.branch_id ?? home)[0]?.id ?? '', to_account_id: bank(home)[0]?.id ?? '', ...preset }}
     patch={(p, v) => {
       if (!p.type && !p.method && !('branch_id' in p)) return fx(p, v)
-      const c = cash(v.branch_id), b = bank(v.branch_id), from = (contra(v) ? fromCash(v) : v.method === 'CASH') ? c[0] : b[0]
+      const c = cash(v.branch_id), b = bank(v.branch_id), side = (contra(v) ? fromCash(v) : v.method === 'CASH') ? c : b, from = side.find(a => a.id === v.account_id) ?? side[0]
       const to = contra(v) ? (toCash(v) ? allCash : b).find(a => a.id !== from?.id) : undefined
       return { ...fx(p, v), account_id: from?.id ?? '', to_account_id: to?.id ?? '', ...(p.type ? { head_id: '' } : {}) }
     }}
-    save={v => api.post(contra(v) ? '/transfers' : '/cashbook', { ...v, charge: v.charge || 0, fx_rate: Number(v.fx_rate) || 0, fx_amount: Number(v.fx_amount) || 0, currency: v.foreign ? v.currency : '', files: v.files.map((f: any) => f.id) })} />
+    save={v => (entry ? (b: any) => api.put(`/cashbook/entries/${entry.id}`, b) : (b: any) => api.post(contra(v) ? '/transfers' : '/cashbook', b))({ ...v, client_id: ['DUE_COLLECTION', 'CUSTOMER_REFUND', 'DIRECT_SALE'].includes(v.type) ? v.client_id : '', charge: v.charge || 0, fx_rate: Number(v.fx_rate) || 0, fx_amount: Number(v.fx_amount) || 0, currency: v.foreign ? v.currency : '', files: v.files.map((f: any) => f.id) })} />
+}
+/** Loads a saved entry and opens it for correction. */
+export function EntryEdit({ id, onClose, onSaved }: { id: number; onClose: () => void; onSaved: () => void }) {
+  const d = useApi(`/cashbook/entries/${id}`)
+  if (d.error) return <Dialog title="Edit entry" size="narrow" onClose={onClose}><Err e={d.error} /></Dialog>
+  return d.data ? <EntryForm type={d.data.txn_type} entry={d.data} onClose={onClose} onSaved={onSaved} /> : null
+}
+export function ReceiptForm({ id, onClose, onSaved }: { id: number; onClose: () => void; onSaved: () => void }) {
+  const { look } = useApp(), { cash, bank } = useAccounts(), d = useApi(`/cashbook/receipts/${id}`), r = d.data, fx = foreignPatch(look, 'amount')
+  if (d.error) return <Dialog title="Edit receipt" size="narrow" onClose={onClose}><Err e={d.error} /></Dialog>
+  if (!r) return null
+  const list = (v: any) => (v.method === 'CASH' ? cash : bank)(r.branch_id)
+  return <FormDialog title={`Edit ${r.receipt_no}, ${r.client_name}`} action="Save changes" done={x => `${x.receipt_no} corrected`} onClose={onClose} onSaved={onSaved}
+    initial={{ date: r.rdate, method: r.method, account_id: r.account_id, amount: r.amount, trx_no: r.trx_no, note: r.note, foreign: !!r.currency, currency: r.currency ?? '', fx_rate: r.fx_rate ?? '', fx_amount: r.fx_amount ?? '', files: [] }}
+    patch={(p, v) => ({ ...fx(p, v), ...(p.method ? { account_id: list(v)[0]?.id ?? '' } : {}) })}
+    save={v => api.put(`/cashbook/receipts/${id}`, { ...v, fx_rate: Number(v.fx_rate) || 0, fx_amount: Number(v.fx_amount) || 0, currency: v.foreign ? v.currency : '', files: v.files.map((f: any) => f.id) })}
+    fields={[{ name: 'date', label: 'Date', type: 'date', req: true }, { name: 'method', label: 'Payment method', type: 'select', req: true, opts: [{ value: 'CASH', label: 'Cash in hand' }, { value: 'BANK', label: 'Bank / online transfer' }] }, { name: 'account_id', label: 'Account', type: 'pick', req: true, opts: v => opt(list(v)) }, { name: 'amount', label: 'Amount (SAR)', type: 'money', req: true, hint: 'It stays on the same invoices, as far as it reaches' }, { name: 'trx_no', label: 'Transaction / cheque number' }, ...foreignFields(look, 'amount'), { name: 'files', label: 'Add a slip', type: 'files', span: 6 }, { name: 'note', label: 'Note', type: 'area', span: 6 }]} />
 }
 export function FilesDialog({ entity, id, onClose }: { entity: string; id: number; onClose: () => void }) {
   const d = useApi(`/attachments/${entity}/${id}`)
@@ -40,11 +61,12 @@ export function FilesDialog({ entity, id, onClose }: { entity: string; id: numbe
 const COLS: Col[] = [{ key: 'date', title: 'Date', nw: true, render: r => day(r.date) }, { key: 'voucher_no', title: 'Voucher', nw: true }, { key: 'type_name', title: 'Type' }, { key: 'head_name', title: 'Category' }, { key: 'particulars', title: 'Particulars' }, { key: 'reference_no', title: 'Reference', off: true }, { key: 'method', title: 'Method', nw: true }, { key: 'account_name', title: 'Account', off: true }, { key: 'branch_name', title: 'Branch', off: true },
   ...(['cash_in', 'cash_out', 'bank_in', 'bank_out'] as const).map(k => ({ key: k, title: { cash_in: 'Cash in', cash_out: 'Cash out', bank_in: 'Bank in', bank_out: 'Bank out' }[k], num: true, total: true, render: (r: any) => (r[k] ? money(r[k]) : '') })), { key: 'status', title: 'Status', render: r => <Tag s={r.status} />, val: r => label(r.status) }]
 function Entries({ params, k, reload, name, title }: { params: any; k: number; reload: () => void; name: string; title: string }) {
-  const { can } = useApp(), [del, setDel] = useState<any>(null), [files, setFiles] = useState<any>(null)
+  const { can } = useApp(), [del, setDel] = useState<any>(null), [files, setFiles] = useState<any>(null), [edit, setEdit] = useState<any>(null)
   const [t, setT] = useState<any>()
   return <><List url="/cashbook" params={params} reloadKey={k} name={name} title={title} cols={COLS} totals={t}
-    acts={r => <>{r.attachments > 0 && <button className="btn bare slim" aria-label={`Attachments of ${r.voucher_no}`} onClick={() => setFiles(r)}><Icon n="clip" size={16} /></button>}{r.txn_type === 'SALE' ? null : (r.ref_table === 'cash_entries' || r.ref_table === 'receipts') && (can('cashbook.delete') || (r.module === 'TRANSFER' && can('transfer.manage'))) && <button className="btn bare slim bad" onClick={() => setDel(r)}>Delete</button>}</>}>{d => { if (JSON.stringify(d.summary) !== JSON.stringify(t)) queueMicrotask(() => setT(d.summary)); return null }}</List>
+    acts={r => <>{r.attachments > 0 && <button className="btn bare slim" aria-label={`Attachments of ${r.voucher_no}`} onClick={() => setFiles(r)}><Icon n="clip" size={16} /></button>}{r.ref_table === 'receipts' && <Link className="btn bare slim" to={`/receipts/${r.ref_id}`} aria-label={`Print ${r.voucher_no}`}><Icon n="print" size={16} /></Link>}{(r.ref_table === 'cash_entries' || r.ref_table === 'receipts') && (can('cashbook.edit') || (r.module === 'TRANSFER' && can('transfer.manage'))) && <button className="btn bare slim" onClick={() => setEdit(r)}>Edit</button>}{r.txn_type === 'SALE' ? null : (r.ref_table === 'cash_entries' || r.ref_table === 'receipts') && (can('cashbook.delete') || (r.module === 'TRANSFER' && can('transfer.manage'))) && <button className="btn bare slim bad" onClick={() => setDel(r)}>Delete</button>}</>}>{d => { if (JSON.stringify(d.summary) !== JSON.stringify(t)) queueMicrotask(() => setT(d.summary)); return null }}</List>
     {del && <Confirm title={`Delete ${del.voucher_no}?`} text={<>{del.particulars}. The balances change at once, and the audit history keeps a copy.</>} action="Delete entry" onClose={() => setDel(null)} onYes={async () => { await api.del(del.ref_table === 'receipts' ? `/cashbook/receipts/${del.ref_id}` : `/cashbook/entries/${del.ref_id}`); toast(`${del.voucher_no} deleted`); reload() }} />}
+    {edit && (edit.ref_table === 'receipts' ? <ReceiptForm id={edit.ref_id} onClose={() => setEdit(null)} onSaved={reload} /> : <EntryEdit id={edit.ref_id} onClose={() => setEdit(null)} onSaved={reload} />)}
     {files && <FilesDialog entity={files.ref_table === 'receipts' ? 'receipt' : 'cash_entry'} id={files.ref_id} onClose={() => setFiles(null)} />}</>
 }
 

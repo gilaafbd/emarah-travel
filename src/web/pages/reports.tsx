@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { day, int, money, qs, r2, saveXlsx, useApi } from '../api.ts'
 import { Amt, ClientPick, Combo, DateRange, Empty, Err, Head, Icon, label, List, opt, Pick, Search, Stats, Table, Tabs, Tag, toast, useApp } from '../ui.tsx'
 import { EntryForm } from './cashbook.tsx'
+import { WhatsApp } from './paper.tsx'
 import { SaleForm } from './sales.tsx'
 
 const useRange = () => { const { today } = useApp(); return useState({ from: `${today.slice(0, 8)}01`, to: today }) }
@@ -42,16 +43,39 @@ export function ClientStatement() {
       <Table name="cst" title={`${x.client.name} statement ${x.from} ${x.to}`} rows={x.rows} loading={d.loading} cols={[{ key: 'jdate', title: 'Date', nw: true, render: l => day(l.jdate) }, { key: 'voucher_no', title: 'Voucher', nw: true, render: l => (l.sale_id ? <Link to={`/sales/${l.sale_id}`}>{l.voucher_no}</Link> : l.voucher_no) }, { key: 'narration', title: 'Particulars', val: l => (l.sale_id ? [l.passenger_name, l.ticket_no, l.pnr, l.route].filter(Boolean).join(', ') : l.narration), render: l => (l.sale_id ? <>{l.passenger_name}<span className="sub">{[l.ticket_no, l.pnr && `PNR ${l.pnr}`, l.route].filter(Boolean).join(', ')}</span></> : l.narration) }, { key: 'debit', title: 'Billed', num: true, total: true, render: l => (l.debit ? money(l.debit) : '') }, { key: 'credit', title: 'Paid', num: true, total: true, render: l => (l.credit ? money(l.credit) : '') }, { key: 'balance', title: 'Balance', num: true }]} /></>}</>
 }
 export function Due() {
-  const { can, look } = useApp(), [q, setQ] = useState<any>({ from: '', to: '', open: '1' }), [tab, setTab] = useState('clients'), [k, bump] = useState(0), [pay, setPay] = useState<any>(null), up = (p: any) => setQ((o: any) => ({ ...o, ...p }))
+  const { can, look, settings } = useApp(), [q, setQ] = useState<any>({ from: '', to: '', open: '1' }), [tab, setTab] = useState('clients'), [k, bump] = useState(0), [pay, setPay] = useState<any>(null), up = (p: any) => setQ((o: any) => ({ ...o, ...p }))
   const sums = [{ key: 'tickets', title: 'Tickets', int: true }, { key: 'due_amount', title: 'Sold on credit', num: true }, { key: 'collected', title: 'Collected', num: true }, { key: 'due', title: 'Still due', num: true, render: (r: any) => <Amt n={r.due} c={r.due > 0 ? 'owe' : ''} /> }, { key: 'status', title: 'Status', val: (r: any) => label(r.due <= 0 ? 'PAID' : r.collected > 0 ? 'PARTIAL' : 'DUE'), render: (r: any) => <Tag s={r.due <= 0 ? 'PAID' : r.collected > 0 ? 'PARTIAL' : 'DUE'} /> }]
-  const cols: any = { clients: [{ key: 'client_name', title: 'Client', render: (r: any) => <><Link to={`/clients/${r.id}`}>{r.client_name}</Link><span className="sub">{r.client_code}, {r.mobile}</span></> }, { key: 'sales_by_name', title: 'Sold by' }, ...sums], staff: [{ key: 'sales_by_name', title: 'Staff' }, { key: 'branch_name', title: 'Branch' }, { key: 'clients', title: 'Clients', int: true }, ...sums],
+  const age = (key: string, title: string) => ({ key, title, num: true, total: true, render: (r: any) => (r[key] ? <Amt n={r[key]} c={key === 'd61' || key === 'd60' ? 'neg' : ''} /> : '') })
+  const cols: any = { aging: [{ key: 'client_name', title: 'Client', render: (r: any) => <><Link to={`/clients/${r.id}`}>{r.client_name}</Link><span className="sub">{r.client_code}, {r.mobile}</span></> }, { key: 'tickets', title: 'Tickets', int: true }, { key: 'oldest', title: 'Oldest', nw: true, render: (r: any) => day(r.oldest) }, age('d7', '0 to 7 days'), age('d15', '8 to 15 days'), age('d30', '16 to 30 days'), age('d60', '31 to 60 days'), age('d61', 'Over 60 days'), { key: 'due', title: 'Still due', num: true, total: true }], clients: [{ key: 'client_name', title: 'Client', render: (r: any) => <><Link to={`/clients/${r.id}`}>{r.client_name}</Link><span className="sub">{r.client_code}, {r.mobile}</span></> }, { key: 'sales_by_name', title: 'Sold by' }, ...sums], staff: [{ key: 'sales_by_name', title: 'Staff' }, { key: 'branch_name', title: 'Branch' }, { key: 'clients', title: 'Clients', int: true }, ...sums],
     tickets: [{ key: 'sale_date', title: 'Date', nw: true, render: (r: any) => day(r.sale_date) }, { key: 'invoice_no', title: 'Invoice', nw: true, render: (r: any) => <Link to={`/sales/${r.id}`}>{r.invoice_no}</Link> }, { key: 'client_name', title: 'Client' }, { key: 'passenger_name', title: 'Passenger', off: true }, { key: 'ticket_no', title: 'Ticket / PNR', render: (r: any) => <>{r.ticket_no}<span className="sub">{r.pnr}</span></> }, { key: 'route', title: 'Route' }, { key: 'vendor_name', title: 'Agent', off: true }, { key: 'sales_by_name', title: 'Sold by', off: true }, ...sums.slice(1), { key: 'collection_date', title: 'Last payment', nw: true, render: (r: any) => day(r.collection_date) }],
     collected: [{ key: 'adate', title: 'Date', nw: true, render: (r: any) => day(r.adate) }, { key: 'receipt_no', title: 'Receipt', nw: true }, { key: 'invoice_no', title: 'Invoice', nw: true }, { key: 'client_name', title: 'Client' }, { key: 'ticket_no', title: 'Ticket / PNR', render: (r: any) => <>{r.ticket_no}<span className="sub">{r.pnr}</span></> }, { key: 'passenger_name', title: 'Passenger', off: true }, { key: 'branch_name', title: 'Branch', off: true }, { key: 'collected_by', title: 'Collected by' }, { key: 'payment_type', title: 'Method', render: (r: any) => label(r.payment_type), val: (r: any) => label(r.payment_type) }, { key: 'note', title: 'Note' }, { key: 'amount', title: 'Amount', num: true, total: true }] }
   return <><Head title="Due collection" note="Who owes for which tickets, and what has been collected" />
     <div className="filters"><Search value={q.search ?? ''} onChange={search => up({ search })} ph="Client, staff, ticket or PNR" /><DateRange from={q.from} to={q.to} onChange={up} /><div className="seg"><button className={q.open ? 'on' : ''} onClick={() => up({ open: '1' })}>Still due</button><button className={q.open ? '' : 'on'} onClick={() => up({ open: '' })}>All credit sales</button></div><Pick value={q.type ?? ''} onChange={type => up({ type })} opts={[{ value: 'REGULAR', label: 'Regular' }, { value: 'WALK_IN', label: 'Walk-in' }]} ph="All customers" /><Pick value={q.staff ?? ''} onChange={staff => up({ staff })} opts={opt(look.staff)} ph="All staff" /></div>
-    <Tabs value={tab} onChange={setTab} tabs={[['clients', 'By client'], ['staff', 'By staff'], ['tickets', 'Tickets'], ['collected', 'Collected']]} />
-    <List key={tab} url="/due" params={{ ...q, tab }} reloadKey={k} name={`due-${tab}`} title={`Due collection ${tab}`} cols={cols[tab]} acts={tab === 'clients' && can('due.collect') && can('cashbook.create') ? r => r.due > 0 && <button className="btn slim main" onClick={() => setPay({ client_id: r.id, amount: r.due })}>Collect</button> : undefined} empty={<div className="empty"><b>{tab === 'collected' ? 'Nothing collected in this period' : 'Nobody owes anything here'}</b></div>}>
+    <Tabs value={tab} onChange={setTab} tabs={[['clients', 'By client'], ['aging', 'By age'], ['staff', 'By staff'], ['tickets', 'Tickets'], ['collected', 'Collected']]} />
+    <List key={tab} url="/due" params={{ ...q, tab }} reloadKey={k} name={`due-${tab}`} title={`Due collection ${tab}`} cols={cols[tab]} acts={['clients', 'aging'].includes(tab) ? r => r.due > 0 && <><WhatsApp slim mobile={r.mobile} text={() => `${settings.company?.name}\nDear ${r.client_name}, your balance due is ${money(r.due)} SAR.`} />{can('due.collect') && can('cashbook.create') && <> <button className="btn slim main" onClick={() => setPay({ client_id: r.id, amount: r.due })}>Collect</button></>}</> : undefined} empty={<div className="empty"><b>{tab === 'collected' ? 'Nothing collected in this period' : 'Nobody owes anything here'}</b></div>}>
       {d => <Stats items={[['Sold on credit', money(d.summary.due_amount), `${int(d.summary.tickets)} tickets`], ['Collected', money(d.summary.collected), `${d.summary.due_amount ? r2(d.summary.collected / d.summary.due_amount * 100) : 0}% recovered`], ['Still due', <Amt n={d.summary.due} c={d.summary.due > 0 ? 'owe' : ''} />, `${int(d.summary.partial)} partly paid, ${int(d.summary.unpaid)} unpaid`]]} />}</List>
     {pay && <EntryForm type="DUE_COLLECTION" preset={pay} onClose={() => setPay(null)} onSaved={() => bump(x => x + 1)} />}</>
 }
 
+
+/** Every report in one place, with a line on what each answers. */
+const ALL: [string, string, string, string][] = [
+  ['/reports/overall', 'Overall sales statement', 'reports.view', 'Income, costs, expenses and net profit of each branch'],
+  ['/reports/sales', 'Sales statement', 'reports.view', 'Sales and profit by day, airline, agent, staff, route or branch'],
+  ['/reports/ledger', 'Unified ledger', 'reports.view', 'Every debit and credit of a client, vendor, account or head'],
+  ['/reports/client', 'Client statement', 'reports.view', 'What one client bought, paid and still owes'],
+  ['/reports/due', 'Due collection', 'due.view', 'Who owes, since when, and what was collected'],
+  ['/targets', 'Sales targets', 'targets.view', 'How close the agency, a branch or a staff member is to a goal'],
+  ['/plv', 'PLV / incentive', 'plv.view', 'What airlines should pay you and have paid'],
+  ['/cashbook', 'Daily cashbook', 'cashbook.view', 'The day\'s cash sheet, collections and branch summary'],
+  ['/cashbook/manual', 'Manual entries report', 'cashbook.view', 'Everything typed into the cashbook by hand'],
+  ['/accounts/verification', 'Verification', 'verify.view', 'Receipts that are still to be checked'],
+  ['/recon/bank', 'Bank statement', 'recon.view', 'The bank\'s statement against your entries'],
+  ['/recon/agent', 'Agent portal', 'recon.view', 'The portal\'s ticket list against your entries'],
+  ['/recon/iata', 'IATA BSP bill', 'recon.view', 'The BSP bill against the tickets of all branches'],
+  ['/admin/audit', 'Audit history', 'audit.view', 'Who did what, and when'],
+]
+export function AllReports() {
+  const { can } = useApp()
+  return <><Head title="All reports" /><div className="panel dir">{ALL.filter(r => can(r[2])).map(([to, t, , note]) => <Link key={to} to={to}><b>{t}</b><span className="muted">{note}</span></Link>)}</div></>
+}

@@ -1,10 +1,11 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { api, int, money, qs, saveXlsx, useApi } from './api.ts'
+import { api, dayMonth, int, money, qs, saveCsv, saveXlsx, useApi } from './api.ts'
+import { tr } from './i18n.ts'
 
 // ---------- app-wide state ----------
 export type Lookups = { branches: any[]; airlines: any[]; vendors: any[]; accounts: any[]; heads: any[]; categories: any[]; services: any[]; currencies: any[]; staff: any[] }
-export type AppState = { me: any; settings: any; today: string; look: Lookups; branch: number | ''; setBranch: (b: number | '') => void; reloadLook: () => void; reloadMe: () => void; can: (p: string) => boolean }
+export type AppState = { me: any; canSend: { email: boolean; sms: boolean }; settings: any; today: string; look: Lookups; branch: number | ''; setBranch: (b: number | '') => void; reloadLook: () => void; reloadMe: () => void; can: (p: string) => boolean }
 export const AppCtx = createContext<AppState>(null as any)
 export const useApp = () => useContext(AppCtx)
 
@@ -24,7 +25,7 @@ export function Toasts() {
 }
 
 const P: Record<string, string> = {
-  plus: 'M12 5v14M5 12h14', menu: 'M4 7h16M4 12h16M4 17h16', bell: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4', sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4', user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4.5 20.5a7.5 7.5 0 0 1 15 0',
+  plus: 'M12 5v14M5 12h14', mail: 'M4 6h16v12H4zM4 7l8 6 8-6', chat: 'M4 19.5l1.3-4A7.5 7.5 0 1 1 8.4 18.5zM9 10.5h6M9 13.5h4', side: 'M4 5h16v14H4zM9.5 5v14', globe: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17M3.5 12h17M12 3.5c3 2.5 3 14.5 0 17M12 3.5c-3 2.5-3 14.5 0 17', eye: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5', menu: 'M4 7h16M4 12h16M4 17h16', bell: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4', sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4', user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4.5 20.5a7.5 7.5 0 0 1 15 0',
   print: 'M7 9V4h10v5M7 17H4.5v-6a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v6H17M7 14h10v6H7z', sheet: 'M5 4h14v16H5zM5 9.5h14M5 14.5h14M11 9.5V20', refresh: 'M20 11a8 8 0 1 0-2 6.3M20 5v6h-6', columns: 'M4 5h16v14H4zM9.3 5v14M14.7 5v14', clip: 'M8 12.5l6-6a3 3 0 0 1 4.3 4.3l-7.8 7.8a5 5 0 0 1-7-7L11 4', x: 'M6 6l12 12M18 6L6 18', back: 'M14.5 5.5L8 12l6.5 6.5', up: 'M12 19V6M6 11l6-6 6 6', down: 'M12 5v13M6 13l6 6 6-6',
 }
 export const Icon = ({ n, size = 18 }: { n: string; size?: number }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={P[n]} /></svg>
@@ -37,8 +38,8 @@ export const Stats = ({ items }: { items: [string, ReactNode, ReactNode?, string
 export const Tabs = ({ tabs, value, onChange }: { tabs: [string, ReactNode][]; value: string; onChange: (k: string) => void }) => (
   <div className="tabs" role="tablist">{tabs.map(([k, l]) => <button key={k} role="tab" aria-selected={k === value} className={k === value ? 'on' : ''} onClick={() => onChange(k)}>{l}</button>)}</div>
 )
-const TONE: Record<string, string> = { PAID: 'good', VERIFIED: 'good', REFUNDED: 'good', CONVERTED: 'good', MATCHED: 'good', ACCEPTED: 'good', COMPLETED: 'good', Done: 'good', Active: 'good', PARTIAL: 'warn', PENDING: 'warn', 'REFUND DUE': 'warn', IN_PROCESS: 'warn', DISPUTED: 'warn', AMOUNT_DIFF: 'warn', Open: 'warn', DUE: 'bad', REJECTED: 'bad', VOIDED: 'bad', ONLY_IN_FILE: 'bad', ONLY_IN_SOFTWARE: 'info', MAILED: 'info' }
-const NAME: Record<string, string> = { TICKET: 'Air ticket', REISSUE: 'Reissue', REFUND: 'Refund', VOID: 'Void sale', BAGGAGE: 'Extra baggage', EMD: 'EMD', SERVICE: 'Service', PAID: 'Paid', PARTIAL: 'Partly paid', DUE: 'Unpaid', REFUNDED: 'Refunded', 'REFUND DUE': 'Refund due', VOIDED: 'Voided', PENDING: 'Pending', VERIFIED: 'Verified', REJECTED: 'Rejected', IN_PROCESS: 'In process', COMPLETED: 'Completed', MAILED: 'Emailed', WALK_IN: 'Walk-in', REGULAR: 'Regular', CASH: 'Cash', BANK: 'Bank / online', ONLY_IN_FILE: 'Not in software', ONLY_IN_SOFTWARE: 'Not in statement', AMOUNT_DIFF: 'Amount differs', MATCHED: 'Matched', CONVERTED: 'Confirmed', IGNORED: 'Removed', ACCEPTED: 'Accepted', DISPUTED: 'Disputed', CANCELLED: 'Cancelled', POSTED: 'Posted', ADJUSTMENT: 'Bill adjustment', AMADEUS_AIR: 'Amadeus AIR', FILE: 'Excel / CSV', DECREASE: 'Decrease', INCREASE: 'Increase', ISSUED: 'Issued', REISSUED: 'Reissued', 'VOID CHARGE': 'Void charge', DONE: 'Done' }
+const TONE: Record<string, string> = { PAID: 'good', VERIFIED: 'good', REFUNDED: 'good', CONVERTED: 'good', MATCHED: 'good', ACCEPTED: 'good', COMPLETED: 'good', Done: 'good', Active: 'good', PARTIAL: 'warn', PENDING: 'warn', 'REFUND DUE': 'warn', IN_PROCESS: 'warn', DISPUTED: 'warn', AMOUNT_DIFF: 'warn', Open: 'warn', Declined: 'bad', FAILED: 'bad', SENT: 'good', DUE: 'bad', REJECTED: 'bad', VOIDED: 'bad', ONLY_IN_FILE: 'bad', ONLY_IN_SOFTWARE: 'info', MAILED: 'info' }
+const NAME: Record<string, string> = { TICKET: 'Air ticket', REISSUE: 'Reissue', REFUND: 'Refund', VOID: 'Void sale', BAGGAGE: 'Extra baggage', EMD: 'EMD', SERVICE: 'Service', PAID: 'Paid', PARTIAL: 'Partly paid', DUE: 'Unpaid', REFUNDED: 'Refunded', 'REFUND DUE': 'Refund due', VOIDED: 'Voided', PENDING: 'Pending', VERIFIED: 'Verified', REJECTED: 'Rejected', IN_PROCESS: 'In process', COMPLETED: 'Completed', MAILED: 'Emailed', WALK_IN: 'Walk-in', REGULAR: 'Regular', CASH: 'Cash', BANK: 'Bank / online', ONLY_IN_FILE: 'Not in software', ONLY_IN_SOFTWARE: 'Not in statement', AMOUNT_DIFF: 'Amount differs', MATCHED: 'Matched', CONVERTED: 'Confirmed', IGNORED: 'Removed', ACCEPTED: 'Accepted', DISPUTED: 'Disputed', CANCELLED: 'Cancelled', POSTED: 'Posted', ADJUSTMENT: 'Bill adjustment', AMADEUS_AIR: 'Amadeus AIR', SABRE_IUR: 'Sabre IUR', SENT: 'Sent', FAILED: 'Not sent', FILE: 'Excel / CSV', DECREASE: 'Decrease', INCREASE: 'Increase', ISSUED: 'Issued', REISSUED: 'Reissued', 'VOID CHARGE': 'Void charge', DONE: 'Done' }
 export const label = (s?: string) => NAME[s ?? ''] ?? s ?? ''
 export const Tag = ({ s }: { s?: string }) => (s ? <span className={`tag ${TONE[s] ?? ''}`}>{label(s)}</span> : null)
 export const Amt = ({ n, c }: { n?: number; c?: string }) => <span className={`num ${c ?? ((n ?? 0) < 0 ? 'neg' : '')}`}>{money(n)}</span>
@@ -83,7 +84,7 @@ export function Combo({ id, value, onChange, options, placeholder, search, picke
   const ref = useRef<HTMLDivElement>(null), list = useRef<HTMLUListElement>(null), lid = useId()
   const all = search ? found : options ?? []
   const cur = value === '' || value == null ? undefined : all.find(o => o.value === value) ?? (last?.value === value ? last : picked?.value === value ? picked : options?.find(o => o.value === value))
-  const shown = useMemo(() => { const s = text.trim().toLowerCase(); return search || !s ? all : all.filter(o => `${o.label} ${o.note ?? ''}`.toLowerCase().includes(s)) }, [all, text, search])
+  const shown = useMemo(() => { const s = text.trim().toLowerCase(); return search || !s ? all : all.filter(o => `${o.label} ${tr(o.label)} ${o.note ?? ''}`.toLowerCase().includes(s)) }, [all, text, search])
   useEffect(() => { if (!open || !search) return; let on = true; const t = setTimeout(() => search(text).then(r => on && (setFound(r), setHot(0)), () => {}), 180); return () => { on = false; clearTimeout(t) } }, [open, text])
   useLayoutEffect(() => {
     if (!open) return
@@ -97,8 +98,8 @@ export function Combo({ id, value, onChange, options, placeholder, search, picke
   const host = ref.current?.closest('dialog') ?? document.body
   return (
     <div className="combo" ref={ref}>
-      <input id={id} className="input" role="combobox" aria-expanded={open} aria-controls={lid} aria-autocomplete="list" autoComplete="off" disabled={disabled} placeholder={cur && open ? cur.label : placeholder ?? 'Choose'}
-        value={open ? text : cur?.label ?? (free ? value ?? '' : '')} onFocus={() => { setOpen(true); setHot(0) }} onClick={() => setOpen(true)} onChange={e => { setText(e.target.value); setHot(0); setOpen(true) }} onBlur={done}
+      <input id={id} className="input" role="combobox" aria-expanded={open} aria-controls={lid} aria-autocomplete="list" autoComplete="off" disabled={disabled} placeholder={cur && open ? cur.label : placeholder ?? (free ? '' : 'Choose')}
+        value={open ? text : cur ? tr(cur.label) : free ? value ?? '' : ''} onFocus={() => { setOpen(true); setHot(0) }} onClick={() => setOpen(true)} onChange={e => { setText(e.target.value); setHot(0); setOpen(true) }} onBlur={done}
         onKeyDown={e => {
           if (e.key === 'ArrowDown') { e.preventDefault(); setOpen(true); setHot(h => Math.min(h + 1, shown.length - 1)) } else if (e.key === 'ArrowUp') { e.preventDefault(); setHot(h => Math.max(h - 1, 0)) }
           else if (e.key === 'Enter' && open) { e.preventDefault(); if (shown[hot] && !(free && text && !shown.length)) choose(shown[hot]); else done() } else if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); setText('') }
@@ -179,7 +180,7 @@ export function Table({ name, title, cols, rows, loading, empty, acts, onRow, to
   return <div className="panel">
     {!bare && <div className="tools"><div className="grow row">{extra}</div>
       {cols.length > 6 && <Pop button={p => <button className="btn slim" {...p}><Icon n="columns" size={16} />Columns</button>}>{cols.map(c => <label key={c.key}><input type="checkbox" checked={!off.includes(c.key)} onChange={() => flip(c.key)} />{c.title}</label>)}</Pop>}
-      <button className="btn slim" disabled={busy || !rows?.length} onClick={async () => { setBusy(true); try { const list = all ? await all() : rows!; await saveXlsx(title, show.map(c => ({ title: c.title, num: c.num })), list.map(r => show.map(c => cell(c, r)))) } catch (e: any) { toast(e.message) } setBusy(false) }}><Icon n="sheet" size={16} />{busy ? 'Preparing' : 'Excel'}</button>
+      <Pop button={p => <button className="btn slim" disabled={busy || !rows?.length} {...p}><Icon n="sheet" size={16} />{busy ? 'Preparing' : 'Export'}</button>}>{([['Excel file', saveXlsx], ['CSV file', saveCsv]] as const).map(([t, save]) => <button key={t} onClick={async () => { setBusy(true); try { const list = all ? await all() : rows!; const use = show.filter(c => c.title && c.key !== 'pick'); await save(title, use.map(c => ({ title: tr(c.title), num: c.num })), list.map(r => use.map(c => { const v = cell(c, r); return typeof v === 'string' ? tr(v) : v }))) } catch (e: any) { toast(e.message) } setBusy(false) }}>{t}</button>)}</Pop>
       <button className="btn slim" disabled={!rows?.length} onClick={() => print()}><Icon n="print" size={16} />Print</button></div>}
     <div className={`tbl ${loading && rows ? 'busy' : ''}`}>{rows && !rows.length ? empty ?? <Empty title="Nothing here yet" /> : !rows ? <div className="empty">{loading ? 'Loading' : ''}</div> : <table>
       <thead><tr>{show.map(c => <th key={c.key} className={c.num || c.int ? 'n' : ''}>{c.title}</th>)}{acts && <th className="acts"><span className="vh">Actions</span></th>}</tr></thead>
@@ -215,7 +216,7 @@ export function Columns({ data }: { data: { date: string; sales: number; profit:
     {Array.from({ length: Math.round(top / step) + 1 }, (_, i) => i * step).map(t => <line key={t} x1={L} x2={W} y1={y(t)} y2={y(t)} stroke="var(--line)" vectorEffect="non-scaling-stroke" />)}
     {data.map((d, i) => <g key={d.date}><rect className="b" x={x(i) + Math.min(w * .15, 4)} width={Math.min(w - Math.min(w * .3, 8), 34)} y={y(d.sales)} height={H - B - y(d.sales)} rx="2" opacity={hot === null || hot === i ? 1 : .5} /><rect className="hit" x={x(i)} width={w} y={0} height={H} onMouseEnter={() => setHot(i)} /></g>)}</svg>
     {Array.from({ length: Math.round(top / step) + 1 }, (_, i) => i * step).map(t => <span key={t} className="muted small num" style={{ position: 'absolute', left: 0, top: `${y(t) / H * 100}%`, transform: 'translateY(-50%)' }}>{t >= 1000 ? `${t / 1000}k` : t}</span>)}
-    {data.map((d, i) => i % every === 0 && <span key={d.date} className="muted small" style={{ position: 'absolute', left: `${(x(i) + Math.min(w, 38) / 2) / W * 100}%`, bottom: -4, transform: 'translateX(-50%)', whiteSpace: 'nowrap' }}>{new Date(`${d.date}T00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span>)}
-    {h && <div className="tip" style={{ left: `${Math.min(88, Math.max(14, (x(hot!) + w / 2) / W * 100))}%`, top: `${y(h.sales) / H * 100}%` }}>{new Date(`${h.date}T00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}: {money(h.sales)}, profit {money(h.profit)}</div>}</div>
+    {data.map((d, i) => i % every === 0 && <span key={d.date} className="muted small" style={{ position: 'absolute', left: `${(x(i) + Math.min(w, 38) / 2) / W * 100}%`, bottom: -4, transform: 'translateX(-50%)', whiteSpace: 'nowrap' }}>{dayMonth(d.date)}</span>)}
+    {h && <div className="tip" style={{ left: `${Math.min(88, Math.max(14, (x(hot!) + w / 2) / W * 100))}%`, top: `${y(h.sales) / H * 100}%` }}>{dayMonth(h.date)}: {money(h.sales)}, profit {money(h.profit)}</div>}</div>
 }
 export const opt = (l: any[], note?: (x: any) => string): Opt[] => l.map(x => ({ value: x.id, label: x.name, note: note?.(x) }))

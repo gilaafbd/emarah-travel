@@ -74,7 +74,7 @@ export async function buildApp() {
       res.header('cache-control', p.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache')
     } })
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api/') || req.method !== 'GET') return reply.code(404).send({ error: 'Not found' })
+      if (/^\/(api|assets)\//.test(req.url) || req.method !== 'GET') return reply.code(404).send({ error: 'Not found' })
       return reply.sendFile('index.html')
     })
   }

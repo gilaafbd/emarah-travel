@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api, day, int, money, useApi } from '../api.ts'
 import { Amt, Confirm, DateRange, FormDialog, Head, Icon, label, List, opt, Pick, Search, Stats, Tag, toast, useApp, type Field } from '../ui.tsx'
-import { EntryForm } from './cashbook.tsx'
+import { EntryEdit, EntryForm } from './cashbook.tsx'
 import { branchField } from './sales.tsx'
 
 function Unsettled({ client }: { client: number }) {
@@ -20,11 +20,11 @@ export function Adjustments() {
     {del && <Confirm title={`Delete ${del.voucher_no}?`} text="The balance goes back to what it was before." action="Delete adjustment" onClose={() => setDel(null)} onYes={async () => { await api.del(`/adjustments/${del.id}`); toast('Deleted'); reload() }} />}</>
 }
 export function Transfers() {
-  const { can } = useApp(), [q, setQ] = useState<any>({ from: '', to: '' }), [form, setForm] = useState(false), [k, bump] = useState(0), [del, setDel] = useState<any>(null), up = (p: any) => setQ((o: any) => ({ ...o, ...p })), reload = () => bump(x => x + 1)
+  const { can } = useApp(), [edit, setEdit] = useState<number>(), [q, setQ] = useState<any>({ from: '', to: '' }), [form, setForm] = useState(false), [k, bump] = useState(0), [del, setDel] = useState<any>(null), up = (p: any) => setQ((o: any) => ({ ...o, ...p })), reload = () => bump(x => x + 1)
   return <><Head title="Balance transfer" note="Money moved between your own drawers and bank accounts">{can('transfer.manage') && <button className="btn main" onClick={() => setForm(true)}><Icon n="plus" />New transfer</button>}</Head>
     <div className="filters"><Search value={q.search ?? ''} onChange={search => up({ search })} ph="Voucher, account or reference" /><DateRange from={q.from} to={q.to} onChange={up} /></div>
-    <List url="/transfers" params={q} reloadKey={k} name="tr" title="Balance transfers" cols={[{ key: 'edate', title: 'Date', nw: true, render: r => day(r.edate) }, { key: 'voucher_no', title: 'Voucher', nw: true }, { key: 'from_name', title: 'From' }, { key: 'to_name', title: 'To' }, { key: 'trx_no', title: 'Reference', val: r => r.trx_no || r.reference_no, render: r => r.trx_no || r.reference_no }, { key: 'particulars', title: 'Note' }, { key: 'charge', title: 'Charge', num: true, total: true }, { key: 'amount', title: 'Amount', num: true, total: true }]} acts={r => can('transfer.manage') && <button className="btn bare slim bad" onClick={() => setDel(r)}>Delete</button>} />
-    {form && <EntryForm type="BANK_DEPOSIT" onClose={() => setForm(false)} onSaved={reload} />}{del && <Confirm title={`Delete ${del.voucher_no}?`} text="The money goes back to the account it came from." action="Delete transfer" onClose={() => setDel(null)} onYes={async () => { await api.del(`/cashbook/entries/${del.id}`); toast('Deleted'); reload() }} />}</>
+    <List url="/transfers" params={q} reloadKey={k} name="tr" title="Balance transfers" cols={[{ key: 'edate', title: 'Date', nw: true, render: r => day(r.edate) }, { key: 'voucher_no', title: 'Voucher', nw: true }, { key: 'from_name', title: 'From' }, { key: 'to_name', title: 'To' }, { key: 'trx_no', title: 'Reference', val: r => r.trx_no || r.reference_no, render: r => r.trx_no || r.reference_no }, { key: 'particulars', title: 'Note' }, { key: 'charge', title: 'Charge', num: true, total: true }, { key: 'amount', title: 'Amount', num: true, total: true }]} acts={r => can('transfer.manage') && <><button className="btn bare slim" onClick={() => setEdit(r.id)}>Edit</button><button className="btn bare slim bad" onClick={() => setDel(r)}>Delete</button></>} />
+    {edit && <EntryEdit id={edit} onClose={() => setEdit(undefined)} onSaved={reload} />}{form && <EntryForm type="BANK_DEPOSIT" onClose={() => setForm(false)} onSaved={reload} />}{del && <Confirm title={`Delete ${del.voucher_no}?`} text="The money goes back to the account it came from." action="Delete transfer" onClose={() => setDel(null)} onYes={async () => { await api.del(`/cashbook/entries/${del.id}`); toast('Deleted'); reload() }} />}</>
 }
 export function Verification() {
   const { look, can } = useApp(), [q, setQ] = useState<any>({ status: 'PENDING', from: '', to: '' }), [k, bump] = useState(0), [sel, setSel] = useState<number[]>([]), [rej, setRej] = useState<number[] | null>(null), up = (p: any) => { setQ((o: any) => ({ ...o, ...p })); setSel([]) }

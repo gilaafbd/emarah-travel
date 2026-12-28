@@ -198,7 +198,7 @@ export default async function admin(app: FastifyInstance) {
     company: z.object({ name: f.req('Agency name', 120), email: f.text(120), mobile: f.text(60), address1: f.text(200), address2: f.text(200), extra: f.text(200), facebook: f.text(200), website: f.text(200), vat_no: f.text(40), currency: z.literal('SAR').default('SAR'), logo_file_id: f.idOpt }),
     invoice: z.object({
       customer_label: f.text(60), authority_label: f.text(60), signature_file_id: f.idOpt, watermark_file_id: f.idOpt, auto_signature: f.bool, due_stamp: f.bool, paid_stamp: f.bool, watermark: f.bool, footer_note: f.text(2000),
-      sections: z.array(z.object({ key: z.string().max(30), on: z.boolean() })).max(20).default([]), show_qr: f.bool, show_words: f.bool, show_tax: f.bool,
+      sections: z.array(z.object({ key: z.string().max(30), on: z.boolean() })).max(20).default([]), language: z.enum(['en', 'bn']).default('en'), show_qr: f.bool, show_words: f.bool, show_tax: f.bool,
     }).partial(),
   }
   route(app, 'PUT', '/admin/settings/:key', 'config.manage', async ({ user, body, req }) => {
