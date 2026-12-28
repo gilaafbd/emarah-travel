@@ -10,7 +10,7 @@ export function Dashboard() {
   const sets: Record<string, [string, string]> = { Today: [today, today], '7 days': [addDays(today, -6), today], 'This month': [`${today.slice(0, 8)}01`, today], '30 days': [addDays(today, -29), today], 'This year': [`${today.slice(0, 5)}01-01`, today], All: ['', ''] }
   const on = (k: string) => tab === k || tab === 'all'
   return <>
-    <Head title={`Good day, ${user.name.split(' ').find(w => w.length > 2 && !w.endsWith('.')) ?? user.name}`} note={x && r.from ? `${day(r.from)} to ${day(r.to)}` : 'All time'}>{can('sales.create') && <Link className="btn main" to="/sales?new=TICKET">New ticket sale</Link>}</Head>
+    <Head title={`Good day, ${me.name.split(' ').find((w: string) => w.length > 2 && !w.endsWith('.')) ?? me.name}`} note={x && r.from ? `${day(r.from)} to ${day(r.to)}` : 'All time'}>{can('sales.create') && <Link className="btn main" to="/sales?new=TICKET">New ticket sale</Link>}</Head>
     <div className="filters"><div className="seg">{Object.keys(sets).map(k => <button key={k} className={preset === k ? 'on' : ''} aria-pressed={preset === k} onClick={() => { setP(k); setR({ from: sets[k][0], to: sets[k][1] }) }}>{k}</button>)}</div><DateRange {...r} onChange={v => { setR(v); setP('') }} /><Pick value={vendor} onChange={setV} opts={opt(look.vendors)} ph="All agents" /><label className="check"><input type="checkbox" checked={noUmrah} onChange={e => setU(e.target.checked)} />Leave out Umrah</label></div>
     <Tabs value={tab} onChange={setTab} tabs={[['sales', 'Sales'], ['money', 'Cash and bank'], ['ops', 'Ticketing'], ['all', 'Everything']]} />
     <Err e={d.error} />
