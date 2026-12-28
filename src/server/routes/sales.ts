@@ -4,6 +4,7 @@ import { one, pool, rows, tx } from '../db.ts'
 import { allocate, applyCredits, checkCredit, createSale, deleteSale, repost, takeMoney, type SaleInput } from '../engine.ts'
 import { assertBranch, bad, dates, f, like, notFound, page, parse, r2, route, scopeBranch, targetBranch, today, Where, type Ctx } from '../http.ts'
 import { audit, filesOf, linkFiles, nextNo } from '../ledger.ts'
+import { saleMessage } from '../notify.ts'
 import { mapColumns, num, readSheet, toDate } from '../sheets.ts'
 
 const CATEGORIES = ['TICKET', 'REISSUE', 'REFUND', 'VOID', 'BAGGAGE', 'EMD', 'SERVICE'] as const
@@ -96,6 +97,7 @@ export default async function sales(app: FastifyInstance) {
       await takeMoney(c, user, b, { date: b.sale_date, branchId: br, clientId: s.client_id, saleIds: [s.id], out: refund, total: refund ? b.client_refund : b.sell })
       if (b.category === 'VOID' && b.void_original) await applyCredits(c, s.client_id, b.sale_date)
       if (!refund) await checkCredit(c, s.client_id)
+      await saleMessage(c, user, s.id)
       return s
     })
   })
@@ -121,6 +123,7 @@ export default async function sales(app: FastifyInstance) {
       await takeMoney(c, user, b, { date: b.sale_date, branchId: br, clientId: clientId!, saleIds: made.map(m => m.id), total: r2(b.passengers.reduce((s, p) => s + p.sell, 0)) })
       await linkFiles(c, user, b.files, 'sale', made[0].id)
       await checkCredit(c, clientId!)
+      await saleMessage(c, user, made[0].id)
       return { group_no: group, sales: made }
     })
   })

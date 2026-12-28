@@ -17,7 +17,7 @@ export function parseAir(text: string): GdsTicket[] {
   const airline = find(/^A-[^;]*;([A-Z0-9]{2})/)?.[1] ?? ''
   const issued = find(/^D-(?:\d{6};){2}(\d{6})/)?.[1] ?? find(/^D-(\d{6})/)?.[1]
   const issue = issued ? `20${issued.slice(0, 2)}-${issued.slice(2, 4)}-${issued.slice(4, 6)}` : null
-  const isVoid = lines.some(l => /^AMD\b.*VOID/.test(l)), isRefund = lines.some(l => /^RFD/.test(l)), isEmd = lines.some(l => /^EMD\d/.test(l))
+  const isVoid = lines.some(l => /^AMD\b.*VOID/.test(l)), rfd = lines.find(l => /^RFD/.test(l)), isEmd = lines.some(l => /^EMD\d/.test(l)), isExchange = lines.some(l => /^FO\d{3}/.test(l))
   const legs = lines.filter(l => /^[HU]-\d/.test(l)).map(l => {
     const p = l.split(';')
     const d = l.match(/\b(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{4}\b/)
@@ -32,20 +32,72 @@ export function parseAir(text: string): GdsTicket[] {
   }).filter(l => /^[A-Z]{3}$/.test(l.from) && /^[A-Z]{3}$/.test(l.to))
   const route: string[] = []
   for (const l of legs) { if (route.at(-1) !== l.from) route.push(l.from); route.push(l.to) }
-  const k = lines.find(l => /^K-/.test(l)) ?? ''
+  // the net fare (KN) is what the agency pays; the published fare (K) counts only without one
+  const k = rfd ?? ['KN-', 'K-', 'KS-'].map(t => lines.find(l => l.startsWith(t) && /\d\.?\d/.test(l))).find(Boolean) ?? ''
   const amounts = [...k.matchAll(/([A-Z]{3})\s*(\d+(?:\.\d+)?)/g)].map(m => ({ cur: m[1], n: +m[2] }))
-  const total = amounts.at(-1), first = amounts[0]
+  const first = amounts[0]
+  // on a refund the last figure of the line is what comes back, written without its currency
+  const back = rfd?.split(';').map(x => x.trim()).filter(x => /^[A-Z]{0,3}\d+(\.\d+)?$/.test(x)).at(-1)
+  const total = rfd ? { cur: rfd.match(/;\s*([A-Z]{3})\s*\d+\.\d/)?.[1] ?? '', n: Number(back?.replace(/^\D+/, '') ?? 0) } : amounts.at(-1)
   // the base fare counts only when it is in the same currency as the total
-  const base = [...amounts].slice(0, -1).reverse().find(a => a.cur === total?.cur)?.n ?? (first && first.cur === total?.cur && amounts.length > 1 ? first.n : 0)
+  const base = rfd ? 0 : [...amounts].slice(0, -1).reverse().find(a => a.cur === total?.cur)?.n ?? (first && first.cur === total?.cur && amounts.length > 1 ? first.n : 0)
   const out: GdsTicket[] = []
   let pax = ''
   for (const l of lines) {
     const i = l.match(/^I-\d+;(?:\d{2})?([^;(]+)/)
     if (i) pax = i[1].trim()
     const t = l.match(/^(?:T-[A-Z]?|TMC?D?[A-Z]?-?)(\d{3})-?(\d{10})/)
-    if (t) out.push({ source: 'AMADEUS_AIR', doc_type: isVoid ? 'VOID' : isRefund ? 'REFUND' : isEmd ? 'EMD' : 'TICKET', pnr, ticket_no: `${t[1]}-${t[2]}`, passenger: pax, airline_code: airline, route: route.join('-'), issue_date: issue,
+    if (t) out.push({ source: 'AMADEUS_AIR', doc_type: isVoid ? 'VOID' : rfd ? 'REFUND' : isEmd ? 'EMD' : isExchange ? 'REISSUE' : 'TICKET', pnr, ticket_no: `${t[1]}-${t[2]}`, passenger: pax, airline_code: airline, route: route.join('-'), issue_date: issue,
       flight_date: legs[0]?.date ?? null, return_date: legs.length > 1 && route[0] === route.at(-1) ? legs.at(-1)!.date : null, base_fare: base, total: total?.n ?? 0, currency: total?.cur ?? '' })
   }
+  return out
+}
+
+/** "28DEC" as a full date: the latest such day that is not after `notAfter`, or the first one on or after `from`. */
+function dayMonth(t: string, ref: string, ahead: boolean): string | null {
+  const m = t.match(/^(\d{2})([A-Z]{3})$/), mon = m ? MON.indexOf(m[2]) + 1 : 0
+  if (!mon) return null
+  const at = (y: number) => `${y}-${String(mon).padStart(2, '0')}-${m![1]}`
+  const y = +ref.slice(0, 4)
+  return ahead ? (at(y) >= ref ? at(y) : at(y + 1)) : at(y) <= ref ? at(y) : at(y - 1)
+}
+/** Read a Sabre interface user record (IUR). Fields sit at fixed places of each record; the numbers below are Sabre's own start positions. */
+export function parseIur(text: string, today = new Date(Date.now() + 86400000).toISOString().slice(0, 10)): GdsTicket[] {
+  const all = text.split(/\r\n|\r|\n/), at = (l: string, start: number, len: number) => l.slice(start - 1, start - 1 + len).trim()
+  const starts = all.flatMap((l, i) => (/^.{11}M0[1-9A-C]/.test(l) ? [i] : []))
+  const out: GdsTicket[] = []
+  starts.forEach((s, n) => {
+    const m0 = all[s], lines = all.slice(s + 1, starts[n + 1]), type = at(m0, 14, 1), issue = dayMonth(at(m0, 3, 5), today, false)
+    const base = { source: 'SABRE_IUR', issue_date: issue, base_fare: 0, total: 0, currency: '' }
+    if (type === '5' || type === 'C') {
+      const no = at(m0, 27, 14).replace(/\D/g, '')
+      if (no.length >= 10) out.push({ ...base, doc_type: 'VOID', pnr: at(m0, 43, 8), ticket_no: no.length === 13 ? `${no.slice(0, 3)}-${no.slice(3)}` : no.slice(0, 10), passenger: '', airline_code: '', route: '', flight_date: null, return_date: null })
+      return
+    }
+    const names: Record<string, string> = {}, seen = new Set<string>()
+    for (const l of lines) if (/^M1\d{2}/.test(l)) names[l.slice(2, 4)] = at(l, 5, 64)
+    const legs = lines.filter(l => /^M3\d{2}1/.test(l)).map(l => ({ date: dayMonth(at(l, 10, 5), issue ?? today, true), from: at(l, 19, 3), to: at(l, 39, 3) })).filter(l => /^[A-Z]{3}$/.test(l.from) && /^[A-Z]{3}$/.test(l.to))
+    const route: string[] = []
+    for (const l of legs) { if (route.at(-1) !== l.from) route.push(l.from); route.push(l.to) }
+    const trip = { pnr: at(m0, 54, 8), route: route.join('-'), flight_date: legs[0]?.date ?? null, return_date: legs.length > 1 && route[0] === route.at(-1) ? legs.at(-1)!.date : null }
+    // accounting lines: document, commission / fare / taxes, then how it was paid
+    const books = lines.flatMap(l => {
+      const m = l.match(/^M5\d{2}(\w{2})\s*([AEGMR])?\s*([A-Z0-9]{2})[#/]\s*(\d{3}(?=\d{10}))?(\d{10})\s*\/\s*[\d.]*\s*\/\s*([A-Z]{3})?\s*([\d.]+)\s*\/(.*)$/)
+      if (!m) return []
+      const tax: number[] = []
+      for (const x of m[8].split('/')) { const n = x.trim().match(/^([\d.]+)\s*([A-Z]{2})?$/); if (/^(ONE|PER|ALL)\b/.test(x.trim())) break; if (n) tax.push(Number(n[1]) || 0) }
+      return [{ pax: m[1], refund: m[2] === 'R', carrier: m[3], no: m[5], cur: m[6] ?? '', fare: Number(m[7]) || 0, total: r2((Number(m[7]) || 0) + tax.reduce((a, b) => a + b, 0)), emd: /\bEMD\b/.test(m[8]), exchange: m[8].includes('-@') }]
+    })
+    for (const l of lines) {
+      if (!/^M2\d{2}/.test(l)) continue
+      const no = at(l, 234, 10)
+      if (!/^\d{10}$/.test(no)) continue
+      seen.add(no)
+      const cur = at(l, 77, 3) || at(l, 35, 3)
+      out.push({ ...base, ...trip, doc_type: books.find(b => b.no === no)?.exchange ? 'REISSUE' : 'TICKET', ticket_no: no, passenger: names[l.slice(2, 4)] ?? '', airline_code: at(l, 232, 2), currency: cur, base_fare: at(l, 35, 3) === cur ? Number(at(l, 38, 8)) || 0 : 0, total: Number(at(l, 80, 8)) || 0 })
+    }
+    for (const b of books) if (!seen.has(b.no)) out.push({ ...base, ...trip, doc_type: b.refund ? 'REFUND' : b.emd ? 'EMD' : b.exchange ? 'REISSUE' : 'TICKET', ticket_no: b.no, passenger: names[b.pax] ?? '', airline_code: b.carrier, currency: b.cur, base_fare: b.fare, total: b.total })
+  })
   return out
 }
 
@@ -72,11 +124,15 @@ export default async function gds(app: FastifyInstance) {
     const up = await req.file()
     if (!up) throw bad('Choose a file')
     const buf = await up.toBuffer(), name = up.filename
-    const tickets = /\.(xlsx|csv|xls)$/i.test(name) ? parseTable(await readSheet(buf, name)) : parseAir(buf.toString('latin1'))
-    if (!tickets.length) throw bad(`No ticket was found in "${name}". Amadeus AIR files, .xlsx and .csv are supported.`)
+    const raw = buf.toString('latin1')
+    const tickets = /\.(xlsx|csv|xls)$/i.test(name) ? parseTable(await readSheet(buf, name)) : parseAir(raw).concat(parseIur(raw))
+    if (!tickets.length) throw bad(`No ticket was found in "${name}". Amadeus AIR, Sabre IUR, Excel and CSV files are supported.`)
     return tx(async c => {
       let added = 0
+      const codes = new Map((await rows(c, `select code, numeric_code from airlines where numeric_code<>''`)).map(a => [a.code, a.numeric_code]))
       for (const t of tickets.slice(0, 5000)) {
+        // Sabre leaves out the airline's three digits
+        if (/^\d{10}$/.test(t.ticket_no) && codes.has(t.airline_code)) t.ticket_no = `${codes.get(t.airline_code)}-${t.ticket_no}`
         const r = await c.query(`insert into gds_items (source, doc_type, pnr, ticket_no, passenger, airline_code, route, issue_date, flight_date, return_date, base_fare, total, currency, file_name, branch_id, created_by)
           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) on conflict do nothing`, [t.source, t.doc_type, t.pnr, t.ticket_no, t.passenger, t.airline_code, t.route, t.issue_date, t.flight_date, t.return_date, t.base_fare, t.total, t.currency, name.slice(0, 200), user.branch_id, user.id])
         added += r.rowCount ?? 0

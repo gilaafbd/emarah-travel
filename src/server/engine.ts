@@ -96,7 +96,7 @@ export async function createSale(c: Db, u: User, branchId: number, s: SaleInput,
   }
   await repost(c, u, id)
   if (s.gds_item_id) {
-    const g = await c.query(`update gds_items set status='CONVERTED' where id=$1 and status='PENDING' and branch_id=$2`, [s.gds_item_id, branchId])
+    const g = await c.query(`update gds_items set status='CONVERTED' where id=$1 and status='PENDING' and ($3::boolean or branch_id=$2)`, [s.gds_item_id, branchId, u.all_branches])
     if (!g.rowCount) throw bad('This GDS ticket was already confirmed')
   }
   await linkFiles(c, u, files, 'sale', id)
@@ -133,20 +133,60 @@ export async function createReceipt(c: Db, u: User, r: ReceiptInput): Promise<{ 
   const acc = await useAccount(c, u, r.accountId, r.method, r.branchId)
   const fx = foreign(r, r.amount)
   const no = await nextNo(c, r.direction === 'IN' ? 'MR' : 'PV', 5)
-  const cl = await one(c, 'select name from clients where id=$1', [r.clientId])
   const row = await one(c, `insert into receipts (receipt_no, rdate, branch_id, client_id, direction, origin, method, account_id, amount, currency, fx_rate, fx_amount, trx_no, note, cash_entry_id, created_by)
     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id`,
     [no, r.date, r.branchId, r.clientId, r.direction, r.origin, r.method, acc.id, r.amount, fx.currency, fx.fx_rate, fx.fx_amount, r.trx_no ?? '', r.note ?? '', r.cashEntryId ?? null, u.id])
+  await postReceipt(c, u, row!.id)
+  return { id: row!.id, receipt_no: no }
+}
+/** (Re)write the ledger posting of a receipt from its stored row. */
+async function postReceipt(c: Db, u: User, id: number) {
+  const r = await one(c, 'select r.*, k.name client_name from receipts r join clients k on k.id=r.client_id where r.id=$1', [id])
+  await voidJournal(c, r.journal_id, u.id)
   const inn = r.direction === 'IN'
   const jid = await post(c, {
-    voucher: no, date: r.date, branchId: r.branchId, module: 'RECEIPT', type: r.origin, refTable: 'receipts', refId: row!.id, userId: u.id, reference: r.trx_no,
-    narration: [inn ? 'Received from' : 'Paid back to', cl!.name, r.note].filter(Boolean).join(', ').replace(', ', ' '),
+    voucher: r.receipt_no, date: r.rdate, branchId: r.branch_id, module: 'RECEIPT', type: r.origin, refTable: 'receipts', refId: id, userId: u.id, reference: r.trx_no,
+    narration: [`${inn ? 'Received from' : 'Paid back to'} ${r.client_name}`, r.note].filter(Boolean).join(', '),
   }, [
-    { e: 'ACCOUNT', id: acc.id, dr: inn ? r.amount : 0, cr: inn ? 0 : r.amount },
-    { e: 'CLIENT', id: r.clientId, dr: inn ? 0 : r.amount, cr: inn ? r.amount : 0 },
+    { e: 'ACCOUNT', id: r.account_id, dr: inn ? r.amount : 0, cr: inn ? 0 : r.amount },
+    { e: 'CLIENT', id: r.client_id, dr: inn ? 0 : r.amount, cr: inn ? r.amount : 0 },
   ])
-  await c.query('update receipts set journal_id=$2 where id=$1', [row!.id, jid])
-  return { id: row!.id, receipt_no: no }
+  await c.query('update receipts set journal_id=$2 where id=$1', [id, jid])
+}
+
+/** Money given back is first matched to the client's unpaid refunds, those in `first` before the others. */
+export async function settleRefunds(c: Db, clientId: number, receiptId: number, amount: number, date: string, first: number[] = []) {
+  let left = amount
+  for (const s of await rows(c, `select id, refund_unpaid from v_sales where client_id=$1 and category='REFUND' and refund_unpaid>0 order by array_position($2::bigint[], id) nulls last, sale_date, id`, [clientId, first])) {
+    if (left <= 0) break
+    const n = r2(Math.min(left, s.refund_unpaid))
+    await c.query(`insert into allocations (sale_id, source, source_id, amount, adate) values ($1,'RECEIPT',$2,$3,$4)`, [s.id, receiptId, n, date])
+    left = r2(left - n)
+  }
+}
+
+export type ReceiptEdit = { date: string; method: 'CASH' | 'BANK'; account_id: number | null; amount: number; trx_no: string; note: string; currency?: string; fx_rate?: number; fx_amount?: number }
+/** Correct a receipt: it keeps its number and stays on the same invoices, as far as the new amount reaches. */
+export async function editReceipt(c: Db, u: User, id: number, b: ReceiptEdit) {
+  const old = await one(c, 'select * from receipts where id=$1 and deleted_at is null for update', [id])
+  if (!old) throw new AppError(404, 'Receipt was not found')
+  const acc = await useAccount(c, u, b.account_id, b.method, old.branch_id)
+  const fx = foreign(b, b.amount)
+  const on = (await rows(c, `select sale_id from allocations where source='RECEIPT' and source_id=$1 order by id`, [id])).map(a => a.sale_id as number)
+  await c.query(`delete from allocations where source='RECEIPT' and source_id=$1`, [id])
+  // a check that was done for other figures no longer counts
+  const same = old.amount === b.amount && old.account_id === acc.id && old.trx_no === b.trx_no
+  await c.query(`update receipts set rdate=$2, method=$3, account_id=$4, amount=$5, currency=$6, fx_rate=$7, fx_amount=$8, trx_no=$9, note=$10, updated_at=now(),
+      verify_status=case when $11 then verify_status else 'PENDING' end, verified_by=case when $11 then verified_by end, verified_at=case when $11 then verified_at end, verify_note=case when $11 then verify_note else '' end where id=$1`,
+    [id, b.date, b.method, acc.id, b.amount, fx.currency, fx.fx_rate, fx.fx_amount, b.trx_no, b.note, same])
+  await postReceipt(c, u, id)
+  if (old.direction === 'OUT') await settleRefunds(c, old.client_id, id, b.amount, b.date, on)
+  else {
+    const used = on.length ? await allocate(c, old.client_id, 'RECEIPT', id, b.amount, b.date, on) : 0
+    if (used < b.amount && old.origin === 'COLLECTION') await allocate(c, old.client_id, 'RECEIPT', id, r2(b.amount - used), b.date)
+  }
+  await audit(c, u, 'UPDATE', 'receipt', id, `${old.receipt_no} edited, ${old.amount.toFixed(2)} to ${b.amount.toFixed(2)}`, { date: [old.rdate, b.date], amount: [old.amount, b.amount], account: [old.account_id, acc.id], reference: [old.trx_no, b.trx_no], note: [old.note, b.note] })
+  return { receipt_no: old.receipt_no as string }
 }
 
 /** Put a credit against unpaid invoices: the given ones in order, otherwise the client's oldest first. Returns what was used. */

@@ -1,5 +1,6 @@
 import readExcel from 'read-excel-file/node'
 import { bad } from './http.ts'
+import { readXls } from './xls.ts'
 
 export type Cell = string | number | boolean | Date | null
 export function parseCsv(text: string): string[][] {
@@ -19,13 +20,21 @@ export function parseCsv(text: string): string[][] {
   if (cell || row.length) { row.push(cell); out.push(row) }
   return out.filter(r => r.some(c => c.trim()))
 }
+/** Many banks call a web page ".xls": take the cells of its tables. */
+export function parseHtml(text: string): string[][] {
+  const plain = (h: string) => h.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/&nbsp;|&#160;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Math.min(+n, 0x10ffff))).replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim()
+  return [...text.matchAll(/<tr[\s>][\s\S]*?(?=<\/tr>|<tr[\s>]|$)/gi)].map(r => [...r[0].matchAll(/<t[dh](\s[^>]*)?>([\s\S]*?)(?=<\/t[dh]>|<t[dh][\s>]|$)/gi)].map(c => plain(c[2]))).filter(r => r.some(Boolean))
+}
+/** The file's first bytes decide how it is read, because banks and portals often give files the wrong ending. */
 export async function readSheet(buf: Buffer, name: string): Promise<Cell[][]> {
-  const ext = name.toLowerCase().split('.').pop()
+  if (!/\.(csv|txt|xlsx|xls|html?)$/i.test(name)) throw bad('Upload an Excel (.xlsx, .xls) or CSV file')
+  const filled = (l: Cell[][]) => l.filter(r => r?.some(c => c !== null && c !== ''))
   try {
-    if (ext === 'csv' || ext === 'txt') return parseCsv(buf.toString('utf8'))
-    if (ext === 'xlsx') return ((await readExcel(buf)) as any)[0].data.filter((r: Cell[]) => r.some(c => c !== null && c !== ''))
-  } catch { throw bad('This file could not be read. Check that it opens in Excel and try again.') }
-  throw bad(ext === 'xls' ? 'Old .xls files are not supported. Save it as .xlsx or .csv and upload again.' : 'Upload an .xlsx or .csv file')
+    if (buf.subarray(0, 2).toString('latin1') === 'PK') return filled(((await readExcel(buf)) as any)[0].data)
+    if (buf.subarray(0, 4).toString('hex') === 'd0cf11e0') return filled(readXls(buf))
+    const text = buf[0] === 0xff && buf[1] === 0xfe ? buf.toString('utf16le') : buf.toString('utf8')
+    return /<t(able|r)[\s>]/i.test(text.slice(0, 20000)) ? parseHtml(text) : parseCsv(text)
+  } catch { throw bad('This file could not be read. Check that it opens in Excel, is not locked with a password, and try again.') }
 }
 export const num = (v: Cell | undefined): number => {
   if (typeof v === 'number') return v

@@ -11,7 +11,7 @@ const active = f.bool.default(true)
 const MASTERS: Record<string, Master> = {
   airlines: { table: 'airlines', label: 'Airline', order: 'name', perm: 'masters.manage', schema: z.object({ code: f.req('Code', 4).transform(s => s.toUpperCase()), numeric_code: f.text(4), name: f.req('Name', 120), is_active: active }) },
   'client-categories': { table: 'client_categories', label: 'Client category', order: 'name', perm: 'masters.manage', schema: z.object({ name: f.req('Name', 80), is_active: active }) },
-  services: { table: 'services', label: 'Service', order: 'grp, name', perm: 'masters.manage', schema: z.object({ name: f.req('Name', 80), grp: z.enum(['GENERAL', 'CARGO', 'UMRAH', 'INVESTOR']), is_active: active }) },
+  services: { table: 'services', label: 'Service', order: 'grp, name', perm: 'masters.manage', schema: z.object({ name: f.req('Name', 80), grp: z.enum(['GENERAL', 'CARGO', 'UMRAH', 'INVESTOR', 'BUILDING', 'FOOD']), default_sell: f.money, default_cost: f.money, note: f.text(300), is_active: active }) },
   branches: { table: 'branches', label: 'Branch', order: 'id', perm: 'users.manage', schema: z.object({ name: f.req('Name', 80), code: f.req('Code', 12).transform(s => s.toUpperCase()), address: f.text(300), phone: f.text(60), email: f.text(120), is_active: active }) },
 }
 
@@ -26,7 +26,7 @@ export default async function admin(app: FastifyInstance) {
       rows(pool, 'select id, name, kind, bank_name, branch_id from accounts where is_active and ($1::int is null or branch_id=$1) order by kind desc, name', [br]),
       rows(pool, `select id, name, kind, grp, system_key from heads where is_active and grp <> 'SYSTEM' order by sort, name`),
       rows(pool, 'select id, name from client_categories where is_active order by name'),
-      rows(pool, 'select id, name, grp from services where is_active order by name'),
+      rows(pool, 'select id, name, grp, default_sell, default_cost from services where is_active order by name'),
       rows(pool, `select code, name, rate from currencies where is_active order by code='SAR' desc, code`),
       rows(pool, 'select id, name, branch_id from users where is_active and ($1::int is null or branch_id=$1) order by name', [br]),
     ])
@@ -36,7 +36,7 @@ export default async function admin(app: FastifyInstance) {
   for (const [url, m] of Object.entries(MASTERS)) {
     const cols = Object.keys(m.schema.shape)
     route(app, 'GET', `/admin/${url}`, m.perm, async ({ q }) => {
-      const w = new Where().when(like(q.search), 'name ilike ?')
+      const w = new Where().when(like(q.search), 'name ilike ?').when(url === 'services' ? q.grp : null, 'grp = ?')
       return { rows: await rows(pool, `select * from ${m.table} ${w} order by ${m.order}`, w.args) }
     })
     route(app, 'POST', `/admin/${url}`, m.perm, async ({ user, body }) => tx(async c => {
@@ -57,7 +57,7 @@ export default async function admin(app: FastifyInstance) {
   }
 
   // ---------- vendors: with balance and opening balance ----------
-  const vendor = z.object({ name: f.req('Name', 120), kind: z.enum(['AGENT', 'PORTAL', 'AIRLINE', 'IATA', 'SUPPLIER']), phone: f.text(60), email: f.text(120), note: f.text(500), is_active: active })
+  const vendor = z.object({ name: f.req('Name', 120), kind: z.enum(['AGENT', 'PORTAL', 'AIRLINE', 'IATA', 'SUPPLIER', 'SUB_AGENT', 'STAFF']), phone: f.text(60), email: f.text(120), note: f.text(500), is_active: active })
   route(app, 'GET', '/admin/vendors', ['masters.manage', 'reports.view'], async ({ q }) => {
     const w = new Where().when(like(q.search), 'v.name ilike ?')
     return { rows: await rows(pool, `select v.*, coalesce((select sum(debit-credit) from v_ledger l where l.entity='VENDOR' and l.entity_id=v.id),0) balance from vendors v ${w} order by v.name`, w.args) }
@@ -106,7 +106,7 @@ export default async function admin(app: FastifyInstance) {
   }))
 
   // ---------- income and expense heads ----------
-  const headSchema = z.object({ name: f.req('Name', 120), kind: z.enum(['INCOME', 'COST', 'EXPENSE']), grp: z.enum(['TICKET', 'GENERAL', 'CARGO', 'UMRAH', 'INVESTOR', 'BUILDING', 'OPERATING']), is_active: active })
+  const headSchema = z.object({ name: f.req('Name', 120), kind: z.enum(['INCOME', 'COST', 'EXPENSE']), grp: z.enum(['TICKET', 'GENERAL', 'CARGO', 'UMRAH', 'INVESTOR', 'BUILDING', 'FOOD', 'OPERATING']), is_active: active })
     .refine(b => (b.kind === 'EXPENSE') === (b.grp === 'OPERATING'), 'Expenses belong to the "Operating" group, income and cost to a business group')
   route(app, 'GET', '/admin/heads', 'masters.manage', async ({ q }) => {
     const w = new Where().add(`grp <> 'SYSTEM'`).when(like(q.search), 'name ilike ?')
@@ -197,7 +197,7 @@ export default async function admin(app: FastifyInstance) {
   const SETTINGS: Record<string, z.ZodType> = {
     company: z.object({ name: f.req('Agency name', 120), email: f.text(120), mobile: f.text(60), address1: f.text(200), address2: f.text(200), extra: f.text(200), facebook: f.text(200), website: f.text(200), vat_no: f.text(40), currency: z.literal('SAR').default('SAR'), logo_file_id: f.idOpt }),
     invoice: z.object({
-      customer_label: f.text(60), authority_label: f.text(60), signature_file_id: f.idOpt, auto_signature: f.bool, due_stamp: f.bool, paid_stamp: f.bool, watermark: f.bool, footer_note: f.text(2000),
+      customer_label: f.text(60), authority_label: f.text(60), signature_file_id: f.idOpt, watermark_file_id: f.idOpt, auto_signature: f.bool, due_stamp: f.bool, paid_stamp: f.bool, watermark: f.bool, footer_note: f.text(2000),
       sections: z.array(z.object({ key: z.string().max(30), on: z.boolean() })).max(20).default([]), show_qr: f.bool, show_words: f.bool, show_tax: f.bool,
     }).partial(),
   }
@@ -206,7 +206,7 @@ export default async function admin(app: FastifyInstance) {
     if (!SETTINGS[key]) throw notFound('Setting')
     const b: any = parse(SETTINGS[key], body)
     await tx(async c => {
-      for (const id of [b.logo_file_id, b.signature_file_id]) if (id) await c.query(`update files set entity='company', entity_id=1 where id=$1 and (uploaded_by=$2 or entity='company')`, [id, user.id])
+      for (const id of [b.logo_file_id, b.signature_file_id, b.watermark_file_id]) if (id) await c.query(`update files set entity='company', entity_id=1 where id=$1 and (uploaded_by=$2 or entity='company')`, [id, user.id])
       await c.query('insert into settings (key, value) values ($1,$2) on conflict (key) do update set value=$2', [key, JSON.stringify(b)])
       await audit(c, user, 'UPDATE', 'settings', key, `Configuration "${key}" saved`)
     })

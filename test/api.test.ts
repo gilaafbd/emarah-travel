@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { after, before, test } from 'node:test'
 
 process.env.DATABASE_URL ??= 'postgres://postgres@localhost:5544/emarah_test'
@@ -368,6 +369,168 @@ test('xlsx export', async () => {
   assert.equal(r.statusCode, 200, r.body.slice(0, 200))
   const { readSheet } = await import('../src/server/sheets.ts')
   assert.deepEqual(await readSheet(r.rawPayload, 'a.xlsx'), [['Name', 'Amount'], ['=1+1', 12.5], ['x', null]])
+})
+
+// ---------- second part: corrections, more file kinds, targets, messages ----------
+test('correcting a cashbook entry and a receipt keeps the number and the ledger in balance', async () => {
+  const head = (await ok('owner', 'GET', '/lookups')).heads.find((h: any) => h.name === 'Electricity').id
+  const before = await bal('ACCOUNT', bank1), cashBefore = await bal('ACCOUNT', cash1)
+  const e = await ok('owner', 'POST', '/cashbook', { type: 'EXPENSE', date: D, head_id: head, method: 'CASH', account_id: cash1, amount: 80, particulars: 'Bill' })
+  assert.equal(await bal('ACCOUNT', cash1), cashBefore - 80)
+  await ok('owner', 'PUT', `/cashbook/entries/${e.id}`, { type: 'EXPENSE', date: D, head_id: head, method: 'BANK', account_id: bank1, amount: 95.5, particulars: 'Bill, corrected' })
+  assert.equal(await bal('ACCOUNT', cash1), cashBefore)
+  assert.equal(await bal('ACCOUNT', bank1), before - 95.5)
+  const row = await ok('owner', 'GET', `/cashbook/entries/${e.id}`)
+  assert.equal(row.voucher_no, e.voucher_no)
+  await fails('owner', 'PUT', `/cashbook/entries/${e.id}`, { type: 'BANK_DEPOSIT', date: D, account_id: cash1, to_account_id: bank1, amount: 5 }, 400, /cannot become/)
+  assert.equal((await rows(pool, 'select 1 from journals where voucher_no=$1 and voided_at is null', [e.voucher_no])).length, 1)
+  await ok('owner', 'DELETE', `/cashbook/entries/${e.id}`)
+  assert.equal(await bal('ACCOUNT', bank1), before)
+
+  const c = (await ok('owner', 'POST', '/clients', { name: 'Edit Co', mobile: '0577' })).id
+  const a = await ok('owner', 'POST', '/sales', sale({ customer_type: 'REGULAR', client_id: c, sell: 500, cost: 400 }))
+  const b = await ok('owner', 'POST', '/sales', sale({ customer_type: 'REGULAR', client_id: c, sell: 300, cost: 200 }))
+  const r = await ok('owner', 'POST', '/due/collect', { date: D, client_id: c, method: 'CASH', account_id: cash1, amount: 600 })
+  const due = async (id: number) => (await one(pool, 'select due from v_sales where id=$1', [id]))!.due
+  assert.deepEqual([await due(a.id), await due(b.id)], [0, 200])
+  await ok('owner', 'POST', '/verification', { ids: [r.receipt_id], status: 'VERIFIED' })
+  await ok('owner', 'PUT', `/cashbook/receipts/${r.receipt_id}`, { date: D, method: 'CASH', account_id: cash1, amount: 450, trx_no: '', note: 'counted again' })
+  assert.deepEqual([await due(a.id), await due(b.id)], [50, 300])
+  assert.equal(await bal('CLIENT', c), 350)
+  const slip = await ok('owner', 'GET', `/receipts/${r.receipt_id}`)
+  assert.equal(slip.receipt.verify_status, 'PENDING')
+  assert.equal(slip.receipt.receipt_no, r.voucher_no)
+  assert.equal(slip.on.length, 1)
+  assert.equal(slip.receipt.client_balance, 350)
+  await ok('owner', 'PUT', `/cashbook/receipts/${r.receipt_id}`, { date: D, method: 'BANK', account_id: bank1, amount: 900, trx_no: 'FT1', note: '' })
+  assert.deepEqual([await due(a.id), await due(b.id)], [0, 0])
+  assert.equal(await bal('CLIENT', c), -100)
+  assert.equal((await ok('owner', 'GET', `/clients/${c}`)).totals.credit, 100)
+})
+
+const at = (parts: [number, string][], len = 0) => { let s = ''; for (const [pos, t] of parts) s = s.padEnd(pos - 1).slice(0, pos - 1) + t; return s.padEnd(len) }
+const [Y, , DD] = [new Date().getUTCFullYear(), 0, 0], MMM = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']
+void DD
+test('Sabre interface record: tickets, flight dates, EMD, refund and void', async () => {
+  const { parseIur, parseAir } = await import('../src/server/routes/gds.ts')
+  const iur = [
+    at([[1, 'AA10DEC0930'], [12, 'M0'], [14, '1'], [15, '25'], [54, 'QWERTY'], [142, '05JAN'], [147, 'MED'], [167, 'DAC']], 230),
+    at([[1, 'M101'], [5, 'RAHMAN/ABDUR MR']], 136), at([[1, 'M102'], [5, 'RAHMAN/SALMA MRS']], 136),
+    at([[1, 'M201'], [5, 'ADT'], [35, 'SAR'], [38, ' 1000.00'], [77, 'SAR'], [80, ' 1250.50'], [232, 'BG'], [234, '1234567890']], 244),
+    at([[1, 'M202'], [5, 'ADT'], [35, 'USD'], [38, '  300.00'], [77, 'SAR'], [80, ' 1300.00'], [232, 'BG'], [234, '1234567891']], 244),
+    at([[1, 'M301'], [5, '1'], [10, '05JAN'], [15, 'AIR'], [19, 'MED'], [39, 'DAC'], [59, 'BG'], [61, '0138'], [66, 'Y']], 80),
+    at([[1, 'M302'], [5, '1'], [10, '20FEB'], [15, 'AIR'], [19, 'DAC'], [39, 'MED'], [59, 'BG'], [61, '0137'], [66, 'Y']], 80),
+    'M50101 BG#1234567890/   0.00/SAR 1000.00/ 250.50/ONE/CA 1.1RAHMAN ABDUR MR/1/F/E',
+    'M50202 BG#1234567891/   0.00/SAR 1125.00/ 175.00/ONE/CA 2.1RAHMAN SALMA MRS/1/F/E-@BG9974444444444/1/01JAN26MED',
+    'M50301 BG#9991112223/   0.00/SAR 90.00/ 10.00/ONE/CA 1.1RAHMAN ABDUR MR/1/F/EMD',
+  ].join('\r')
+  const t = parseIur(iur, '2026-12-28')
+  assert.equal(t.length, 3)
+  assert.deepEqual({ ...t[0] }, { source: 'SABRE_IUR', issue_date: '2026-12-10', doc_type: 'TICKET', pnr: 'QWERTY', ticket_no: '1234567890', passenger: 'RAHMAN/ABDUR MR', airline_code: 'BG', route: 'MED-DAC-MED', flight_date: '2027-01-05', return_date: '2027-02-20', base_fare: 1000, total: 1250.5, currency: 'SAR' })
+  assert.deepEqual([t[1].doc_type, t[1].total, t[1].base_fare, t[1].passenger], ['REISSUE', 1300, 0, 'RAHMAN/SALMA MRS'])
+  assert.deepEqual([t[2].doc_type, t[2].ticket_no, t[2].total], ['EMD', '9991112223', 100])
+  const v = parseIur(at([[1, 'AA11DEC1000'], [12, 'M0'], [14, '5'], [15, '25'], [27, '9971234567890'], [41, '01'], [43, 'QWERTY']], 67), '2026-12-28')
+  assert.deepEqual([v[0].doc_type, v[0].ticket_no, v[0].pnr, v[0].issue_date], ['VOID', '997-1234567890', 'QWERTY', '2026-12-11'])
+  const rf = parseIur([at([[1, 'AA12DEC1000'], [12, 'M0'], [14, '2'], [15, '25'], [54, 'QWERTY']], 230), at([[1, 'M101'], [5, 'RAHMAN/ABDUR MR']], 136), 'M50101RBG#1234567890/   0.00/SAR 800.00/ 50.00/ONE/CA 1.1RAHMAN ABDUR MR/F'].join('\r\n'), '2026-12-28')
+  assert.deepEqual([rf[0].doc_type, rf[0].total], ['REFUND', 850])
+
+  // through the queue the airline's three digits are added, and the ticket can be sold from another branch by an all-branch user
+  const up = await upload('owner', '/gds/import', 'SABRE.PNR', iur)
+  assert.deepEqual([up.status, up.body.added], [200, 3])
+  const q = (await ok('owner', 'GET', '/gds?status=PENDING&search=QWERTY')).rows
+  assert.ok(q.some((g: any) => g.ticket_no === '997-1234567890'))
+  const g = q.find((x: any) => x.ticket_no === '997-1234567890')
+  await ok('owner', 'POST', '/sales', sale({ branch_id: branch2, cash_account_id: cash2, ticket_no: g.ticket_no, gds_item_id: g.id, passenger_name: g.passenger, cost: g.total, sell: 1400 }))
+  await fails('owner', 'POST', '/sales', sale({ ticket_no: '997-5550000001', gds_item_id: g.id }), 400, /already confirmed/)
+
+  // Amadeus: net fare before published fare, refunds from their own line, exchanges as reissues
+  const air = (x: string[]) => parseAir(['AIR-BLK207;7A;;1;1', 'AMD 1;1/1;', 'MUC1A ABC123;0101;', 'A-BIMAN;BG 9972', 'D-261210;261210;261210', 'H-001;002OMED;MADINAH;DAC;DHAKA;BG 0138 Y Y 05JAN0100 0900 05JAN;OK', ...x, 'I-001;01RAHMAN/ABDUR MR;;', 'T-K997-1234500001', 'ENDX'].join('\n'))
+  assert.equal(air(['KN-FSAR900.00;;;;SAR1100.00;', 'K-FSAR1000.00;;;;SAR1250.00;'])[0].total, 1100)
+  const back = air(['RFDF;10DEC26;I;SAR1000.00;0.00;1000.00;;;;;;150.00;850.00'])[0]
+  assert.deepEqual([back.doc_type, back.total, back.currency], ['REFUND', 850, 'SAR'])
+  assert.equal(air(['K-FSAR1000.00;;;;SAR1250.00;', 'FO997-1234500000MED01DEC26'])[0].doc_type, 'REISSUE')
+})
+
+test('statements in old Excel and web-page form are read', async () => {
+  const { readSheet } = await import('../src/server/sheets.ts')
+  const old = await readSheet(fs.readFileSync(new URL('./bank-statement.xls', import.meta.url)), 'bank-statement.xls')
+  assert.deepEqual(old[1].map(v => (v instanceof Date ? v.toISOString().slice(0, 10) : v)), ['2026-12-05', 'Transfer from customer', 'FT900001', null, 1250.75, 2250.75])
+  const page = await readSheet(Buffer.from('<html><body><table><tr><td>Date</td><td>Ref</td><td>Credit</td></tr><tr><td>05/12/2026</td><td>FT&amp;1</td><td>1,250.75</td></tr></table>'), 'statement.xls')
+  assert.deepEqual(page, [['Date', 'Ref', 'Credit'], ['05/12/2026', 'FT&1', '1,250.75']])
+  await assert.rejects(readSheet(Buffer.from('d0cf11e0a1b11ae1', 'hex'), 'broken.xls'), /could not be read/)
+})
+
+test('food service, sales targets, aging and staff ledgers', async () => {
+  const l = await ok('owner', 'GET', '/lookups'), food = l.services.find((x: any) => x.name === 'Lunch')
+  await ok('owner', 'PUT', `/admin/services/${food.id}`, { name: 'Lunch', grp: 'FOOD', default_sell: 20, default_cost: 12, is_active: true })
+  assert.equal((await ok('owner', 'GET', '/admin/services?grp=FOOD')).rows.length, 4)
+  const t = await ok('owner', 'POST', '/targets', { title: 'Month', scope: 'BRANCH', branch_id: branch2, metric: 'PROFIT', amount: 1000, start_date: D, end_date: D })
+  const reach = async () => (await ok('owner', 'GET', '/targets')).rows.find((x: any) => x.id === t.id).reached
+  const was = await reach()
+  await ok('owner', 'POST', '/sales', { category: 'SERVICE', sale_date: D, branch_id: branch2, service_id: food.id, vendor_id: vendor, customer_type: 'WALK_IN', passenger_name: 'Group', mobile: '0599', sell: 400, cost: 240 })
+  assert.equal(await reach(), was + 160)
+  assert.equal((await ok('owner', 'GET', '/reports/overall')).groups.find((g: any) => g.key === 'FOOD').profit.total, 160)
+  await fails('owner', 'POST', '/targets', { title: 'x', scope: 'STAFF', metric: 'SALES', amount: 5, start_date: D, end_date: D }, 400, /staff/)
+  const ag = await ok('owner', 'GET', '/due?tab=aging&open=1')
+  assert.equal(Math.round(ag.rows.reduce((s: number, r: any) => s + r.d7 + r.d15 + r.d30 + r.d60 + r.d61, 0) * 100), Math.round(ag.summary.due * 100))
+  const staff = (await ok('owner', 'POST', '/admin/vendors', { name: 'Kamal, staff', kind: 'STAFF' })).id
+  await ok('owner', 'POST', '/cashbook', { type: 'AGENT_PAYMENT', date: D, vendor_id: staff, method: 'CASH', account_id: cash1, amount: 50, particulars: 'Advance' })
+  assert.equal(await bal('VENDOR', staff), 50)
+})
+
+test('quotations and passports can be changed; a sold quotation is closed', async () => {
+  const q = await ok('owner', 'POST', `/clients/${client}/quotations`, { quote_date: D, title: 'Umrah', items: [{ name: 'Package', qty: 2, price: 1500 }] })
+  await ok('owner', 'PUT', `/quotations/${q.id}`, { quote_date: D, title: 'Umrah', items: [{ name: 'Package', qty: 3, price: 1500 }] })
+  assert.equal((await ok('owner', 'GET', `/quotations/${q.id}`)).quote.total, 4500)
+  const umrah = (await ok('owner', 'GET', '/lookups')).services.find((x: any) => x.name === 'Umrah Package').id
+  const s = await ok('owner', 'POST', '/sales', { category: 'SERVICE', sale_date: D, service_id: umrah, vendor_id: vendor, customer_type: 'REGULAR', client_id: client, passenger_name: 'Regular Co', mobile: '0555', sell: 4500, cost: 4000 })
+  await ok('owner', 'POST', `/quotations/${q.id}/status`, { status: 'Accepted', sale_id: s.id })
+  await fails('owner', 'PUT', `/quotations/${q.id}`, { quote_date: D, title: 'x', items: [{ name: 'y', qty: 1, price: 1 }] }, 400, /already sold/)
+  const p = await ok('owner', 'POST', `/clients/${client}/passports`, { holder_name: 'A', passport_no: 'EA1', expiry_date: `${Y + 1}-01-01` })
+  await ok('owner', 'PUT', `/client-passports/${p.id}`, { holder_name: 'A B', passport_no: 'EA1234567' })
+  assert.equal((await ok('owner', 'GET', `/clients/${client}/passports`)).rows[0].passport_no, 'EA1234567')
+  await fails('jed', 'GET', `/quotations/${q.id}`, undefined, 401)
+})
+
+test('messages: secrets stay on the server, texts are filled, failures are retried and shown', async () => {
+  const { flush, intlMobile, publicHost } = await import('../src/server/notify.ts')
+  assert.deepEqual(['0551234567', '01712345678', '+966 55 123 4567', '0088017123', '123'].map(intlMobile), ['966551234567', '8801712345678', '966551234567', '', ''])
+  for (const h of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '192.168.1.1', '::1']) await assert.rejects(publicHost(h), /public internet/)
+  const base = { smtp_host: 'mail.example.com', smtp_port: 587, smtp_user: 'u', smtp_from: 'desk@example.com', smtp_password: 'top-secret-1', sms_url: 'https://sms.example.com/send?key={key}&to={to}&text={message}', sms_key: 'top-secret-2', sale_sms: true, receipt_email: true, sale_text: 'Hi {name}, {ticket} total {total}', receipt_text: 'Got {amount}, due {due}' }
+  await fails('owner', 'PUT', '/admin/notify', { ...base, sms_url: 'http://sms.example.com/{to}' }, 400, /https/)
+  await ok('owner', 'PUT', '/admin/notify', base)
+  const seen = JSON.stringify([await ok('owner', 'GET', '/admin/notify'), await ok('owner', 'GET', '/me')])
+  assert.ok(!/top-secret/.test(seen)); assert.ok(/"has_smtp_password":true/.test(seen)); assert.ok(!/sms\.example/.test(JSON.stringify(await ok('owner', 'GET', '/me'))))
+  await pool.query(`delete from outbox`)
+  await ok('owner', 'POST', '/sales', sale({ passenger_name: 'MSG/ONE MR', mobile: '0561112223', ticket_no: '997-7770000001', sell: 1500 }))
+  await pool.query(`update clients set email='client@example.com' where id=$1`, [client])
+  await ok('owner', 'POST', '/due/collect', { date: D, client_id: client, method: 'CASH', account_id: cash1, amount: 10 })
+  const box = await rows(pool, 'select channel, recipient, body from outbox order by id')
+  assert.deepEqual(box[0], { channel: 'SMS', recipient: '966561112223', body: 'Hi MSG/ONE MR, 997-7770000001 total 1,500.00' })
+  assert.equal(box[1].recipient, 'client@example.com'); assert.match(box[1].body, /^Got 10\.00, due /)
+  const got: string[] = []
+  await flush({ SMS: async (_c, to) => { got.push(to) }, EMAIL: async () => { throw Object.assign(new Error('bad login top-secret-1'), { code: 'EAUTH' }) } })
+  assert.deepEqual(got, ['966561112223'])
+  const list = (await ok('owner', 'GET', '/admin/messages')).rows
+  assert.deepEqual(list.map((m: any) => m.status), ['PENDING', 'SENT']); assert.match(list[0].error, /user name or password/); assert.ok(!/top-secret/.test(JSON.stringify(list)))
+  await fails('nobody', 'GET', '/admin/messages', undefined, 401)
+  await ok('owner', 'PUT', '/admin/notify', { ...base, sale_sms: false, receipt_email: false })
+})
+
+test('password reset link works once and ends old sessions', async () => {
+  const { createHash } = await import('node:crypto')
+  const role = (await ok('owner', 'GET', '/admin/roles')).rows.find((r: any) => r.name === 'Viewer').id
+  const id = (await ok('owner', 'POST', '/admin/users', { name: 'Reset Me', username: 'resetme', email: 'reset@example.com', role_id: role, branch_id: branch2, password: PW })).id
+  assert.deepEqual(await ok('x', 'POST', '/forgot', { username: 'no-such-user' }), { ok: true })
+  await ok('rm', 'POST', '/login', { username: 'resetme', password: PW })
+  const token = 'a-long-test-token-1234567890'
+  await pool.query(`insert into password_resets (token_hash, user_id, expires_at) values ($1,$2, now() + interval '5 minutes')`, [createHash('sha256').update(token).digest('hex'), id])
+  await fails('x', 'POST', '/reset', { token, password: 'short' }, 400, /10 characters/)
+  await ok('x', 'POST', '/reset', { token, password: 'a brand new pass' })
+  await fails('x', 'POST', '/reset', { token, password: 'another new pass' }, 400, /no longer valid/)
+  await fails('rm', 'GET', '/me', undefined, 401)
+  await ok('rm', 'POST', '/login', { username: 'resetme', password: 'a brand new pass' })
+  await fails('rm', 'GET', '/admin/notify', undefined, 403)
 })
 
 test('login attempts are limited', async () => {

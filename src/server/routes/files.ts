@@ -6,6 +6,7 @@ import writeExcel from 'write-excel-file/node'
 import { z } from 'zod'
 import { config } from '../config.ts'
 import { one, pool, rows } from '../db.ts'
+import { notifySettings, ready } from '../notify.ts'
 import { assertBranch, bad, f, notFound, parse, route } from '../http.ts'
 
 // the type is decided by the file's first bytes, not by its name
@@ -41,7 +42,8 @@ export default async function files(app: FastifyInstance) {
   // logo is shown on the sign-in page too
   app.get('/api/brand', async () => {
     const s = (await one(pool, `select value from settings where key='company'`))?.value ?? {}
-    return { name: s.name ?? 'Emarah Travel', logo: !!s.logo_file_id }
+    const n = await notifySettings(pool)
+    return { name: s.name ?? 'Emarah Travel', logo: !!s.logo_file_id, reset: ready(n).email && !!n.base_url }
   })
   app.get('/api/brand/logo', async (_req, reply) => {
     const s = (await one(pool, `select value from settings where key='company'`))?.value ?? {}

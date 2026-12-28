@@ -1,7 +1,8 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { one, pool, rows, tx, type Db } from '../db.ts'
-import { allocate, createReceipt, deleteReceipt } from '../engine.ts'
+import { allocate, createReceipt, deleteReceipt, editReceipt, settleRefunds } from '../engine.ts'
+import { receiptMessage } from '../notify.ts'
 import { AppError, assertBranch, bad, dates, f, like, notFound, page, parse, r2, route, scopeBranch, targetBranch, today, Where } from '../http.ts'
 import { audit, foreign, head, linkFiles, nextNo, post, useAccount, voidJournal, type Line } from '../ledger.ts'
 
@@ -37,9 +38,24 @@ export async function createEntry(c: Db, user: any, raw: unknown) {
     else await allocate(c, cl.id, 'RECEIPT', r.id, b.amount, b.date)
     await linkFiles(c, user, b.files, 'receipt', r.id)
     await audit(c, user, 'CREATE', 'receipt', r.id, `${TYPES[b.type]} ${r.receipt_no}, ${cl.name}, ${b.amount.toFixed(2)}`)
+    if (!out) await receiptMessage(c, user, r.id)
     return { voucher_no: r.receipt_no, receipt_id: r.id }
   }
 
+  const x = await work(c, user, b, branchId)
+  const no = await nextNo(c, contra ? 'TRF' : 'CBV')
+  const e = await one(c, `insert into cash_entries (voucher_no, edate, branch_id, txn_type, head_id, client_id, vendor_id, product, sub_type, method, account_id, to_account_id, amount, charge, currency, fx_rate, fx_amount, reference_no, trx_no, particulars, created_by)
+    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) returning id`, [no, b.date, branchId, ...x.row, user.id])
+  const j = await post(c, { voucher: no, date: b.date, branchId, module: contra ? 'TRANSFER' : 'CASHBOOK', type: b.type, refTable: 'cash_entries', refId: e!.id, narration: [x.who, b.particulars].filter(Boolean).join(', '), reference: b.reference_no || b.trx_no, userId: user.id }, x.lines)
+  await c.query('update cash_entries set journal_id=$2 where id=$1', [e!.id, j])
+  await linkFiles(c, user, b.files, 'cash_entry', e!.id)
+  await audit(c, user, 'CREATE', 'cash_entry', e!.id, `${TYPES[b.type]} ${no}, ${x.who}, ${b.amount.toFixed(2)}`)
+  return { id: e!.id, voucher_no: no }
+}
+
+/** Check an entry that is not a client receipt, and work out its accounts, ledger lines and stored values. */
+async function work(c: Db, user: any, b: z.output<typeof entry>, branchId: number) {
+  const contra = CONTRA.includes(b.type)
   const method = b.type === 'BANK_DEPOSIT' || b.type === 'DRAWER_TRANSFER' ? 'CASH' : b.type === 'BANK_WITHDRAWAL' || b.type === 'BANK_TRANSFER' ? 'BANK' : b.method
   const acc = await useAccount(c, user, b.account_id, method, contra ? undefined : branchId)
   let to: { id: number; name: string } | null = null
@@ -70,26 +86,31 @@ export async function createEntry(c: Db, user: any, raw: unknown) {
     lines = [{ e: 'HEAD', id: h.id, dr: sale ? 0 : b.amount, cr: sale ? b.amount : 0 }, { e: 'ACCOUNT', id: acc.id, dr: sale ? b.amount : 0, cr: sale ? 0 : b.amount }]
     who = h.name
   }
-  const no = await nextNo(c, contra ? 'TRF' : 'CBV')
-  const e = await one(c, `insert into cash_entries (voucher_no, edate, branch_id, txn_type, head_id, client_id, vendor_id, product, sub_type, method, account_id, to_account_id, amount, charge, currency, fx_rate, fx_amount, reference_no, trx_no, particulars, created_by)
-    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) returning id`,
-    [no, b.date, branchId, b.type, contra || VENDOR.includes(b.type) ? null : b.head_id, b.client_id, b.vendor_id, b.product, b.sub_type, method, acc.id, to?.id ?? null, b.amount, contra ? b.charge : 0, fx.currency, fx.fx_rate, fx.fx_amount, b.reference_no, b.trx_no, b.particulars, user.id])
-  const j = await post(c, { voucher: no, date: b.date, branchId, module: contra ? 'TRANSFER' : 'CASHBOOK', type: b.type, refTable: 'cash_entries', refId: e!.id, narration: [who, b.particulars].filter(Boolean).join(', '), reference: b.reference_no || b.trx_no, userId: user.id }, lines)
-  await c.query('update cash_entries set journal_id=$2 where id=$1', [e!.id, j])
-  await linkFiles(c, user, b.files, 'cash_entry', e!.id)
-  await audit(c, user, 'CREATE', 'cash_entry', e!.id, `${TYPES[b.type]} ${no}, ${who}, ${b.amount.toFixed(2)}`)
-  return { id: e!.id, voucher_no: no }
+  if (b.type === 'DIRECT_SALE' && b.client_id) {
+    const cl = await one(c, 'select name, branch_id from clients where id=$1 and deleted_at is null', [b.client_id])
+    if (!cl) throw bad('Choose the client')
+    assertBranch(user, cl.branch_id)
+    who = `${who}, ${cl.name}`
+  }
+  return { lines, who, row: [b.type, contra || VENDOR.includes(b.type) ? null : b.head_id, b.type === 'DIRECT_SALE' ? b.client_id : null, VENDOR.includes(b.type) ? b.vendor_id : null, b.product, b.sub_type, method, acc.id, to?.id ?? null, b.amount, contra ? b.charge : 0, fx.currency, fx.fx_rate, fx.fx_amount, b.reference_no, b.trx_no, b.particulars] }
 }
 
-/** Money given back is first matched to the client's unpaid refunds. */
-async function settleRefunds(c: Db, clientId: number, receiptId: number, amount: number, date: string) {
-  let left = amount
-  for (const s of await rows(c, `select id, refund_unpaid from v_sales where client_id=$1 and category='REFUND' and refund_unpaid>0 order by sale_date, id`, [clientId])) {
-    if (left <= 0) break
-    const n = r2(Math.min(left, s.refund_unpaid))
-    await c.query(`insert into allocations (sale_id, source, source_id, amount, adate) values ($1,'RECEIPT',$2,$3,$4)`, [s.id, receiptId, n, date])
-    left = r2(left - n)
-  }
+/** Correct an entry. It keeps its voucher number; the old posting is voided and a new one written. */
+async function editEntry(c: Db, user: any, id: number, raw: unknown) {
+  const old = await one(c, 'select * from cash_entries where id=$1 and deleted_at is null for update', [id])
+  if (!old) throw notFound('Entry')
+  assertBranch(user, old.branch_id)
+  const b = parse(entry, raw), contra = CONTRA.includes(b.type)
+  if (b.date > (await today(c))) throw bad('The date cannot be in the future')
+  if (b.type === 'DUE_COLLECTION' || b.type === 'CUSTOMER_REFUND' || contra !== CONTRA.includes(old.txn_type)) throw bad('An entry cannot become this type. Delete it and enter it again.')
+  const x = await work(c, user, b, old.branch_id)
+  await voidJournal(c, old.journal_id, user.id)
+  const j = await post(c, { voucher: old.voucher_no, date: b.date, branchId: old.branch_id, module: contra ? 'TRANSFER' : 'CASHBOOK', type: b.type, refTable: 'cash_entries', refId: id, narration: [x.who, b.particulars].filter(Boolean).join(', '), reference: b.reference_no || b.trx_no, userId: user.id }, x.lines)
+  await c.query(`update cash_entries set edate=$2, txn_type=$3, head_id=$4, client_id=$5, vendor_id=$6, product=$7, sub_type=$8, method=$9, account_id=$10, to_account_id=$11, amount=$12, charge=$13, currency=$14, fx_rate=$15, fx_amount=$16, reference_no=$17, trx_no=$18, particulars=$19, journal_id=$20, updated_at=now() where id=$1`, [id, b.date, ...x.row, j])
+  await linkFiles(c, user, b.files, 'cash_entry', id)
+  const now = await one(c, 'select * from cash_entries where id=$1', [id])
+  await audit(c, user, 'UPDATE', 'cash_entry', id, `${old.voucher_no} edited, ${old.amount.toFixed(2)} to ${b.amount.toFixed(2)}`, Object.fromEntries(Object.keys(now).filter(k => !['updated_at', 'journal_id'].includes(k) && JSON.stringify(now[k]) !== JSON.stringify(old[k])).map(k => [k, [old[k], now[k]]])))
+  return { voucher_no: old.voucher_no }
 }
 
 const TAB: Record<string, string> = {
@@ -119,6 +140,44 @@ export default async function cashbook(app: FastifyInstance) {
       ${src} ${grp} order by j.jdate desc, j.id desc ${page(q)}`, w.args)
     const t = await one(pool, `select count(*)::int total, coalesce(sum(cash_in),0) cash_in, coalesce(sum(cash_out),0) cash_out, coalesce(sum(bank_in),0) bank_in, coalesce(sum(bank_out),0) bank_out from (select j.id, ${SUMS} ${src} ${grp}) x`, w.args)
     return { rows: list.map(r => ({ ...r, type_name: r.module === 'RECEIPT' ? { SALE: 'Ticket / service sale', COLLECTION: 'Client Due Collection', REFUND: 'Client refund' }[r.txn_type as string] : TYPES[r.txn_type as T] ?? r.module })), total: t!.total, summary: t }
+  })
+
+  // ---------- corrections ----------
+  const mayEdit = (user: any, contra: boolean) => { if (!user.permissions.includes('*') && !user.permissions.includes('cashbook.edit') && !(contra && user.permissions.includes('transfer.manage'))) throw new AppError(403, 'You do not have permission for this') }
+  route(app, 'GET', '/cashbook/entries/:id', ['cashbook.edit', 'transfer.manage'], async ({ user, id }) => {
+    const e = await one(pool, 'select * from cash_entries where id=$1 and deleted_at is null', [id])
+    if (!e) throw notFound('Entry')
+    assertBranch(user, e.branch_id)
+    return e
+  })
+  route(app, 'PUT', '/cashbook/entries/:id', ['cashbook.edit', 'transfer.manage'], async ({ user, id, body }) => tx(async c => {
+    mayEdit(user, !!(await one(c, 'select 1 from cash_entries where id=$1 and to_account_id is not null', [id])))
+    return editEntry(c, user, id, body)
+  }))
+  route(app, 'GET', '/cashbook/receipts/:id', 'cashbook.edit', async ({ user, id }) => {
+    const r = await one(pool, 'select r.*, k.name client_name from receipts r join clients k on k.id=r.client_id where r.id=$1 and r.deleted_at is null', [id])
+    if (!r) throw notFound('Receipt')
+    assertBranch(user, r.branch_id)
+    return r
+  })
+  route(app, 'PUT', '/cashbook/receipts/:id', 'cashbook.edit', async ({ user, id, body }) => tx(async c => {
+    const r = await one(c, 'select branch_id from receipts where id=$1 and deleted_at is null', [id])
+    if (!r) throw notFound('Receipt')
+    assertBranch(user, r.branch_id)
+    const b = parse(z.object({ date: f.date, method: z.enum(['CASH', 'BANK']), account_id: f.idOpt, amount: f.amount, trx_no: f.text(80), note: f.text(500), currency: f.text(3).optional(), fx_rate: z.coerce.number().min(0).max(1e6).optional(), fx_amount: f.money.optional(), files: f.ids }), body)
+    if (b.date > (await today(c))) throw bad('The date cannot be in the future')
+    await linkFiles(c, user, b.files, 'receipt', id)
+    return editReceipt(c, user, id, b)
+  }))
+  /** One receipt with everything its printed slip shows. */
+  route(app, 'GET', '/receipts/:id', ['cashbook.view', 'sales.view', 'due.view', 'clients.view'], async ({ user, id }) => {
+    const r = await one(pool, `select r.*, a.name account_name, u.name created_by_name, k.name client_name, k.code client_code, k.mobile client_mobile, k.email client_email,
+        coalesce((select sum(debit-credit) from v_ledger l where l.entity='CLIENT' and l.entity_id=r.client_id),0) client_balance
+      from receipts r join accounts a on a.id=r.account_id join clients k on k.id=r.client_id left join users u on u.id=r.created_by where r.id=$1 and r.deleted_at is null`, [id])
+    if (!r) throw notFound('Receipt')
+    assertBranch(user, r.branch_id)
+    return { receipt: r, branch: await one(pool, 'select name, address, phone, email from branches where id=$1', [r.branch_id]),
+      on: await rows(pool, `select s.id, s.invoice_no, s.passenger_name, s.ticket_no, s.pnr, s.route, s.sell, s.due, a.amount from allocations a join v_sales s on s.id=a.sale_id where a.source='RECEIPT' and a.source_id=$1 order by a.id`, [id]) }
   })
 
   route(app, 'DELETE', '/cashbook/entries/:id', ['cashbook.delete', 'transfer.manage'], async ({ user, id }) => tx(async c => {
@@ -185,9 +244,9 @@ export default async function cashbook(app: FastifyInstance) {
     }
   })
 
-  route(app, 'GET', '/attachments/:entity/:id', ['sales.view', 'cashbook.view', 'due.view'], async ({ user, id, req }) => {
+  route(app, 'GET', '/attachments/:entity/:id', ['sales.view', 'cashbook.view', 'due.view', 'clients.view'], async ({ user, id, req }) => {
     const entity = (req.params as any).entity
-    if (!['sale', 'cash_entry', 'receipt'].includes(entity)) throw notFound('File')
+    if (!['sale', 'cash_entry', 'receipt', 'passport'].includes(entity)) throw notFound('File')
     return { rows: await rows(pool, 'select id, name, mime, size from files where entity=$1 and entity_id=$2 and ($3::int is null or branch_id=$3) order by id', [entity, id, user.all_branches ? null : user.branch_id]) }
   })
 }

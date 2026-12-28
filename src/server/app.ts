@@ -16,10 +16,12 @@ import clients from './routes/clients.ts'
 import dashboard from './routes/dashboard.ts'
 import filesRoutes from './routes/files.ts'
 import gds from './routes/gds.ts'
+import messages from './routes/messages.ts'
 import plv from './routes/plv.ts'
 import recon from './routes/recon.ts'
 import reports from './routes/reports.ts'
 import sales from './routes/sales.ts'
+import targets from './routes/targets.ts'
 
 const DB_MESSAGES: Record<string, string> = {
   '23505': 'A record with the same value already exists',
@@ -64,7 +66,7 @@ export async function buildApp() {
 
   await app.register(async a => {
     await auth(a)
-    for (const r of [admin, filesRoutes, clients, sales, gds, cashbook, adjustments, plv, recon, reports, dashboard]) await r(a)
+    for (const r of [admin, filesRoutes, clients, sales, gds, cashbook, adjustments, plv, recon, reports, dashboard, targets, messages]) await r(a)
   })
 
   if (fs.existsSync(path.join(config.webDir, 'index.html'))) {

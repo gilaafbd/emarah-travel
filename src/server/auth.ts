@@ -6,6 +6,7 @@ import { config } from './config.ts'
 import { one, pool, rows, tx } from './db.ts'
 import { AppError, bad, f, parse, route, type User } from './http.ts'
 import { audit } from './ledger.ts'
+import { isEmail, notifySettings, ready, sendEmail } from './notify.ts'
 
 const kdf = promisify(scrypt) as (p: string, s: Buffer, n: number, o: object) => Promise<Buffer>
 const COST = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
@@ -105,10 +106,41 @@ export default async function auth(app: FastifyInstance) {
     return { ok: true }
   })
 
+  // ---------- forgotten password ----------
+  app.post('/api/forgot', async req => {
+    const b = parse(z.object({ username: f.req('User name or e-mail', 120) }), req.body)
+    limit(`forgot:${req.ip}`, 10)
+    limit(`forgot-user:${b.username.toLowerCase()}`, 3)
+    const n = await notifySettings(pool)
+    const u = await one(pool, `select id, name, email, branch_id from users where is_active and (lower(username)=lower($1) or (email<>'' and lower(email)=lower($1))) order by (lower(username)=lower($1)) desc limit 1`, [b.username])
+    // the answer is the same whether or not the account exists
+    if (u && isEmail(u.email) && ready(n).email && n.base_url) {
+      const token = randomBytes(32).toString('base64url')
+      await pool.query(`delete from password_resets where user_id=$1 or expires_at < now()`, [u.id])
+      await pool.query(`insert into password_resets (token_hash, user_id, expires_at) values ($1,$2, now() + interval '30 minutes')`, [sha(token), u.id])
+      await audit(pool, u as any, 'PASSWORD', 'user', u.id, `${u.name} asked for a password reset link`, undefined, req.ip)
+      sendEmail(pool, u.email, 'Set a new password', `Dear ${u.name},\n\nOpen this link within 30 minutes to set a new password:\n${n.base_url}/reset#${token}\n\nIf you did not ask for this, ignore this message. Your password stays as it is.`).catch(e => console.error('reset mail', e.code ?? e.message))
+    }
+    return { ok: true }
+  })
+  app.post('/api/reset', async req => {
+    limit(`reset:${req.ip}`, 10)
+    const b = parse(z.object({ token: z.string().min(20, 'This link is not complete').max(200), password: newPassword }), req.body)
+    const hash = await hashPassword(b.password)
+    return tx(async c => {
+      const r = await one(c, `delete from password_resets p using users u where p.token_hash=$1 and p.expires_at > now() and u.id=p.user_id and u.is_active returning u.id, u.name, u.branch_id`, [sha(b.token)])
+      if (!r) throw bad('This link is no longer valid. Ask for a new one.')
+      await c.query('update users set password_hash=$2, must_change_password=false where id=$1', [r.id, hash])
+      await c.query('delete from sessions where user_id=$1', [r.id])
+      await audit(c, r as any, 'PASSWORD', 'user', r.id, `${r.name} set a new password with a reset link`, undefined, req.ip)
+      return { ok: true }
+    })
+  })
+
   route(app, 'GET', '/me', null, async ({ user }) => {
-    const settings = Object.fromEntries((await rows(pool, 'select key, value from settings')).map(s => [s.key, s.value]))
+    const settings = Object.fromEntries((await rows(pool, `select key, value from settings where key in ('company','invoice')`)).map(s => [s.key, s.value]))
     const today = (await one(pool, 'select current_date d'))!.d
-    return { user, settings, today }
+    return { user, settings, today, can_send: ready(await notifySettings(pool)) }
   })
   route(app, 'POST', '/me/password', null, async ({ user, body, req }) => {
     const b = parse(z.object({ current: z.string().min(1, 'Enter your current password'), next: newPassword }), body)

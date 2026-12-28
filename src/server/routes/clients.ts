@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { one, pool, rows, tx, type Db } from '../db.ts'
 import { applyCredits } from '../engine.ts'
 import { assertBranch, bad, f, like, notFound, page, parse, r2, route, scopeBranch, targetBranch, today, Where, type User } from '../http.ts'
-import { audit, balance, head, nextNo, post } from '../ledger.ts'
+import { audit, balance, head, linkFiles, nextNo, post } from '../ledger.ts'
 
 const schema = z.object({
   code: f.text(20), name: f.req('Name', 160), category_id: f.idOpt, client_type: z.enum(['Individual', 'B2B', 'B2C', 'Corporate', 'Sub-Agent']).default('Individual'),
@@ -106,14 +106,24 @@ export default async function clients(app: FastifyInstance) {
     const cols = Object.keys(s.schema.shape)
     route(app, 'GET', `/clients/:id/${s.url}`, 'clients.view', async ({ user, id }) => {
       await getClient(pool, user, id)
-      return { rows: await rows(pool, `select t.*, u.name created_by_name from ${s.table} t left join users u on u.id=t.created_by where t.client_id=$1 and t.deleted_at is null order by ${s.order.split(', ').map(o => `t.${o}`).join(', ')}`, [id]) }
+      return { rows: await rows(pool, `select t.*, u.name created_by_name${s.url === 'passports' ? `, (select count(*)::int from files x where x.entity='passport' and x.entity_id=t.id) attachments` : ''} from ${s.table} t left join users u on u.id=t.created_by where t.client_id=$1 and t.deleted_at is null order by ${s.order.split(', ').map(o => `t.${o}`).join(', ')}`, [id]) }
     })
     route(app, 'POST', `/clients/:id/${s.url}`, 'clients.manage', async ({ user, id, body }) => tx(async c => {
       await getClient(c, user, id)
       const b: any = parse(s.schema, body)
       const r = await one(c, `insert into ${s.table} (client_id, created_by, ${cols.join(',')}) values ($1,$2,${cols.map((_, i) => `$${i + 3}`).join(',')}) returning id`, [id, user.id, ...cols.map(k => b[k])])
+      if (s.url === 'passports') await linkFiles(c, user, parse(z.object({ files: f.ids }), body).files, 'passport', r!.id)
       await audit(c, user, 'CREATE', s.table, r!.id, `${s.label} added for client #${id}`)
       return r
+    }))
+    route(app, 'PUT', `/client-${s.url}/:id`, 'clients.manage', async ({ user, id, body }) => tx(async c => {
+      const r = await one(c, `select client_id from ${s.table} where id=$1 and deleted_at is null`, [id])
+      if (!r) throw notFound(s.label)
+      await getClient(c, user, r.client_id)
+      const b: any = parse(s.schema, body)
+      await c.query(`update ${s.table} set ${cols.map((k, i) => `${k}=$${i + 2}`).join(',')} where id=$1`, [id, ...cols.map(k => b[k])])
+      if (s.url === 'passports') await linkFiles(c, user, parse(z.object({ files: f.ids }), body).files, 'passport', id)
+      await audit(c, user, 'UPDATE', s.table, id, `${s.label} of client #${r.client_id} changed`)
     }))
     route(app, 'DELETE', `/client-${s.url}/:id`, 'clients.manage', async ({ user, id }) => tx(async c => {
       const r = await one(c, `select client_id from ${s.table} where id=$1 and deleted_at is null`, [id])
@@ -125,16 +135,46 @@ export default async function clients(app: FastifyInstance) {
   }
   route(app, 'GET', '/clients/:id/quotations', 'clients.view', async ({ user, id }) => {
     await getClient(pool, user, id)
-    return { rows: await rows(pool, 'select t.*, u.name created_by_name from quotations t left join users u on u.id=t.created_by where t.client_id=$1 and t.deleted_at is null order by t.id desc', [id]) }
+    return { rows: await rows(pool, 'select t.*, u.name created_by_name, s.invoice_no from quotations t left join users u on u.id=t.created_by left join sales s on s.id=t.sale_id and s.deleted_at is null where t.client_id=$1 and t.deleted_at is null order by t.id desc', [id]) }
   })
+  const quote = z.object({ quote_date: f.date, valid_until: f.dateOpt, title: f.req('Title', 200), note: f.text(1000), items: z.array(z.object({ name: f.req('Item', 200), qty: z.coerce.number().positive().max(1e5), price: f.money })).min(1, 'Add at least one item').max(50) })
+  const sum = (items: { qty: number; price: number }[]) => r2(items.reduce((s, i) => s + i.qty * i.price, 0))
   route(app, 'POST', '/clients/:id/quotations', 'clients.manage', async ({ user, id, body }) => tx(async c => {
     const cl = await getClient(c, user, id)
-    const b = parse(z.object({ quote_date: f.date, valid_until: f.dateOpt, title: f.req('Title', 200), note: f.text(1000), items: z.array(z.object({ name: f.req('Item', 200), qty: z.coerce.number().positive().max(1e5), price: f.money })).min(1, 'Add at least one item').max(50) }), body)
-    const total = r2(b.items.reduce((s, i) => s + i.qty * i.price, 0))
+    const b = parse(quote, body)
     const r = await one(c, 'insert into quotations (quote_no, client_id, branch_id, quote_date, valid_until, title, items, total, note, created_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id, quote_no',
-      [await nextNo(c, 'QT'), id, cl.branch_id, b.quote_date, b.valid_until, b.title, JSON.stringify(b.items), total, b.note, user.id])
+      [await nextNo(c, 'QT'), id, cl.branch_id, b.quote_date, b.valid_until, b.title, JSON.stringify(b.items), sum(b.items), b.note, user.id])
     await audit(c, user, 'CREATE', 'quotation', r!.id, `Quotation ${r!.quote_no} for ${cl.name}`)
     return r
+  }))
+  const getQuote = async (db: Db, u: User, id: number) => {
+    const r = await one(db, 'select t.*, u.name created_by_name, s.invoice_no from quotations t left join users u on u.id=t.created_by left join sales s on s.id=t.sale_id and s.deleted_at is null where t.id=$1 and t.deleted_at is null', [id])
+    if (!r) throw notFound('Quotation')
+    assertBranch(u, r.branch_id)
+    return r
+  }
+  route(app, 'GET', '/quotations/:id', 'clients.view', async ({ user, id }) => {
+    const r = await getQuote(pool, user, id)
+    return { quote: r, client: await getClient(pool, user, r.client_id), branch: await one(pool, 'select name, address, phone, email from branches where id=$1', [r.branch_id]) }
+  })
+  route(app, 'PUT', '/quotations/:id', 'clients.manage', async ({ user, id, body }) => tx(async c => {
+    const old = await getQuote(c, user, id)
+    if (old.invoice_no) throw bad(`This quotation is already sold as ${old.invoice_no}`)
+    const b = parse(quote, body)
+    await c.query('update quotations set quote_date=$2, valid_until=$3, title=$4, items=$5, total=$6, note=$7, updated_at=now() where id=$1', [id, b.quote_date, b.valid_until, b.title, JSON.stringify(b.items), sum(b.items), b.note])
+    await audit(c, user, 'UPDATE', 'quotation', id, `Quotation ${old.quote_no} changed`)
+  }))
+  route(app, 'POST', '/quotations/:id/status', 'clients.manage', async ({ user, id, body }) => tx(async c => {
+    const old = await getQuote(c, user, id)
+    const b = parse(z.object({ status: z.enum(['Open', 'Accepted', 'Declined']), sale_id: f.idOpt }), body)
+    if (b.sale_id && !(await one(c, 'select 1 from sales where id=$1 and client_id=$2 and deleted_at is null', [b.sale_id, old.client_id]))) throw notFound('Sale')
+    await c.query('update quotations set status=$2, sale_id=coalesce($3, sale_id), updated_at=now() where id=$1', [id, b.status, b.sale_id])
+    await audit(c, user, 'UPDATE', 'quotation', id, `Quotation ${old.quote_no}: ${b.status.toLowerCase()}`)
+  }))
+  route(app, 'DELETE', '/quotations/:id', 'clients.manage', async ({ user, id }) => tx(async c => {
+    const old = await getQuote(c, user, id)
+    await c.query('update quotations set deleted_at=now() where id=$1', [id])
+    await audit(c, user, 'DELETE', 'quotation', id, `Quotation ${old.quote_no} deleted`)
   }))
   void balance
 }

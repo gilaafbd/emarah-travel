@@ -38,6 +38,7 @@ const migrations: { id: string; run: (c: Db) => Promise<void> }[] = [
       await seed(c)
     },
   },
+  { id: '002_messages_targets_food', run: async c => { await c.query(fs.readFileSync(new URL('./schema-002.sql', import.meta.url), 'utf8')) } },
 ]
 
 export async function migrate() {

@@ -5,7 +5,7 @@ import { balance } from '../ledger.ts'
 import { createEntry } from './cashbook.ts'
 import { getClient } from './clients.ts'
 
-const GROUPS: [string, string][] = [['TICKET', 'Ticket sales and profit'], ['GENERAL', 'General services'], ['CARGO', 'Cargo'], ['UMRAH', 'Umrah and Hajj'], ['INVESTOR', 'Investor services'], ['BUILDING', 'Building']]
+const GROUPS: [string, string][] = [['TICKET', 'Ticket sales and profit'], ['GENERAL', 'General services'], ['CARGO', 'Cargo'], ['UMRAH', 'Umrah and Hajj'], ['INVESTOR', 'Investor services'], ['FOOD', 'Food and catering'], ['BUILDING', 'Building']]
 
 // a ticket counts as sold on credit when it was not fully paid at the counter
 const DUE = `(select s.*, s.sell - coalesce((select sum(al.amount) from allocations al join receipts r on r.id=al.source_id and r.origin='SALE' where al.source='RECEIPT' and al.sale_id=s.id),0) due_amount
@@ -83,6 +83,12 @@ export default async function reports(app: FastifyInstance) {
     const summary = await one(pool, `select count(*)::int tickets, coalesce(sum(due_amount),0) due_amount, coalesce(sum(due_amount-due),0) collected, coalesce(sum(due),0) due, count(*) filter (where due<=0)::int paid_full, count(*) filter (where due>0 and due<due_amount)::int partial, count(*) filter (where due>=due_amount)::int unpaid from ${DUE} x ${w}`, w.args)
     const sums = `count(*)::int tickets, sum(due_amount) due_amount, sum(due_amount-due) collected, sum(due) due`
     let list: any[], total: number
+    if (q.tab === 'aging') {
+      const slot = (a: string) => `coalesce(sum(due) filter (where ${a}),0)`, age = 'current_date - sale_date'
+      list = await rows(pool, `select client_id id, client_name, client_code, max(mobile) mobile, count(*)::int tickets, min(sale_date) oldest, ${slot(`${age} <= 7`)} d7, ${slot(`${age} between 8 and 15`)} d15, ${slot(`${age} between 16 and 30`)} d30, ${slot(`${age} between 31 and 60`)} d60, ${slot(`${age} > 60`)} d61, sum(due) due
+        from ${DUE} x ${w} and x.due > 0 group by 1,2,3 order by due desc, client_name ${page(q)}`, w.args)
+      return { rows: list, total: (await one(pool, `select count(distinct client_id)::int n from ${DUE} x ${w} and x.due > 0`, w.args))!.n, summary }
+    }
     if (q.tab === 'staff') { list = await rows(pool, `select sales_by id, sales_by_name, string_agg(distinct branch_name, ', ') branch_name, count(distinct client_id)::int clients, ${sums} from ${DUE} x ${w} group by 1,2 order by due desc`, w.args); total = list.length }
     else if (q.tab === 'tickets') { list = await rows(pool, `select x.*, x.due_amount-x.due collected, (select max(adate) from allocations a where a.sale_id=x.id) collection_date from ${DUE} x ${w} order by x.sale_date desc, x.id desc ${page(q)}`, w.args); total = summary!.tickets }
     else if (q.tab === 'collected') {
